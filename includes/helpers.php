@@ -1,0 +1,375 @@
+<?php
+declare(strict_types=1);
+
+/* ------------------------------------------------------------------ */
+/*  Output                                                             */
+/* ------------------------------------------------------------------ */
+
+function e($s): string
+{
+    return htmlspecialchars((string)$s, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+}
+
+function json_out(array $data, int $code = 200): never
+{
+    if (!headers_sent()) {
+        http_response_code($code);
+        header('Content-Type: application/json; charset=utf-8');
+        header('Cache-Control: no-store');
+        header('X-Content-Type-Options: nosniff');
+    }
+    echo json_encode($data, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+    exit;
+}
+
+function json_ok(array $data = []): never
+{
+    json_out(['ok' => true] + $data);
+}
+
+function json_err(string $code, int $http = 400): never
+{
+    json_out(['ok' => false, 'error' => $code], $http);
+}
+
+function redirect(string $url): never
+{
+    header('Location: ' . $url, true, 303);
+    exit;
+}
+
+function flash(?string $msg = null, string $type = 'success'): ?array
+{
+    if ($msg !== null) {
+        $_SESSION['flash'] = ['msg' => $msg, 'type' => $type];
+        return null;
+    }
+    $f = $_SESSION['flash'] ?? null;
+    unset($_SESSION['flash']);
+    return $f;
+}
+
+/* ------------------------------------------------------------------ */
+/*  Misc                                                               */
+/* ------------------------------------------------------------------ */
+
+function cfg(string $key, $default = null)
+{
+    return $GLOBALS['CONFIG'][$key] ?? $default;
+}
+
+function base_url(string $path = ''): string
+{
+    return rtrim((string)cfg('base_url', ''), '/') . '/' . ltrim($path, '/');
+}
+
+function now_utc(): string
+{
+    return gmdate('Y-m-d H:i:s');
+}
+
+/** MySQL DATETIME (UTC) -> ISO-8601 "Z" string for JavaScript. */
+function iso(?string $dt): ?string
+{
+    return $dt ? str_replace(' ', 'T', $dt) . 'Z' : null;
+}
+
+function random_hex(int $bytes): string
+{
+    return bin2hex(random_bytes($bytes));
+}
+
+function new_project_key(): string
+{
+    return 'pk_' . random_hex(12); // 27 chars
+}
+
+function client_ip(): string
+{
+    $hdr = (string)cfg('client_ip_header', '');
+    if ($hdr !== '' && !empty($_SERVER[$hdr])) {
+        $ip = trim(explode(',', (string)$_SERVER[$hdr])[0]);
+        if (filter_var($ip, FILTER_VALIDATE_IP)) {
+            return $ip;
+        }
+    }
+    return (string)($_SERVER['REMOTE_ADDR'] ?? '0.0.0.0');
+}
+
+function is_https(): bool
+{
+    return (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off')
+        || (($_SERVER['HTTP_X_FORWARDED_PROTO'] ?? '') === 'https')
+        || ((int)($_SERVER['SERVER_PORT'] ?? 0) === 443);
+}
+
+/** Trim, strip control characters (keeps \n and \t), normalise line endings. */
+function clean_text($s): string
+{
+    $s = str_replace(["\r\n", "\r"], "\n", (string)$s);
+    $s = preg_replace('/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/u', '', $s) ?? '';
+    return trim($s);
+}
+
+function clean_line($s, int $max): string
+{
+    $s = preg_replace('/\s+/u', ' ', clean_text($s)) ?? '';
+    return mb_substr($s, 0, $max);
+}
+
+function valid_email(string $email): bool
+{
+    return $email !== '' && strlen($email) <= 190 && filter_var($email, FILTER_VALIDATE_EMAIL) !== false;
+}
+
+function valid_color($c): bool
+{
+    return is_string($c) && preg_match('/^#[0-9a-fA-F]{6}$/', $c) === 1;
+}
+
+/** Normalise the comma-separated allowed-domains list. */
+function normalise_domains(string $csv): string
+{
+    $out = [];
+    foreach (preg_split('/[\s,]+/', strtolower($csv)) as $d) {
+        $d = trim($d);
+        if ($d === '') {
+            continue;
+        }
+        if (str_contains($d, '://')) {
+            $d = (string)parse_url($d, PHP_URL_HOST);
+        }
+        $d = preg_replace('/^www\./', '', trim($d, "./ "));
+        if ($d !== '' && preg_match('/^[a-z0-9.-]+$/', $d)) {
+            $out[$d] = true;
+        }
+    }
+    return implode(',', array_keys($out));
+}
+
+/** True when $host equals an allowed domain or is a subdomain of one. */
+function domain_allowed(string $allowedCsv, string $host): bool
+{
+    $host = strtolower(trim($host, '.'));
+    if ($host === '') {
+        return false;
+    }
+    foreach (explode(',', $allowedCsv) as $d) {
+        $d = trim($d);
+        if ($d !== '' && ($host === $d || str_ends_with($host, '.' . $d))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* ------------------------------------------------------------------ */
+/*  App settings (dashboard branding) – key/value table               */
+/* ------------------------------------------------------------------ */
+
+function app_setting_defaults(): array
+{
+    return [
+        'app_name'      => 'Live Chat',
+        'logo_url'      => '',
+        'primary_color' => '#6A36AE',
+        'accent_color'  => '#B44FD1',
+        'success_color' => '#7CB342',
+        'danger_color'  => '#D93F4C',
+        'sidebar_bg'    => '#1E1530',
+    ];
+}
+
+function app_settings(): array
+{
+    static $cache = null;
+    if ($cache !== null) {
+        return $cache;
+    }
+    $cache = app_setting_defaults();
+    try {
+        foreach (q('SELECT name, value FROM settings')->fetchAll() as $r) {
+            if (array_key_exists($r['name'], $cache)) {
+                $cache[$r['name']] = $r['value'];
+            }
+        }
+    } catch (Throwable $e) {
+        // table missing before install – keep defaults
+    }
+    return $cache;
+}
+
+function app_setting(string $key): string
+{
+    return (string)(app_settings()[$key] ?? '');
+}
+
+/* ------------------------------------------------------------------ */
+/*  Widget customisation registry                                     */
+/*                                                                    */
+/*  Every option a project can customise is declared ONCE here.        */
+/*  The project form, server-side validation, the widget config API    */
+/*  and the live preview are all generated from this list — to add a   */
+/*  new option, add one line here and read it in widget.js.            */
+/*                                                                    */
+/*  'col' => true means it lives in its own projects column (from the  */
+/*  spec); everything else is stored in projects.theme_json.           */
+/* ------------------------------------------------------------------ */
+
+function widget_fields(): array
+{
+    $sel = fn(array $o) => ['type' => 'select', 'options' => $o];
+    return [
+        // ---- Texts
+        'header_title'     => ['group' => 'Texts', 'label' => 'Header title', 'type' => 'text', 'max' => 100, 'default' => 'Chat with us', 'col' => true],
+        'subtitle'         => ['group' => 'Texts', 'label' => 'Header subtitle', 'type' => 'text', 'max' => 120, 'default' => 'We typically reply in a few minutes'],
+        'online_title'     => ['group' => 'Texts', 'label' => 'Online status text', 'type' => 'text', 'max' => 60, 'default' => "We're online"],
+        'away_title'       => ['group' => 'Texts', 'label' => 'Away status text', 'type' => 'text', 'max' => 60, 'default' => "We're away"],
+        'welcome_message'  => ['group' => 'Texts', 'label' => 'Welcome message', 'type' => 'textarea', 'max' => 500, 'default' => 'Hi! How can we help you today? Please don\'t share patient information in this chat.', 'col' => true],
+        'away_message'     => ['group' => 'Texts', 'label' => 'Away message', 'type' => 'textarea', 'max' => 500, 'default' => "We're away right now. Leave your email and we'll reply soon.", 'col' => true],
+        'notice_text'      => ['group' => 'Texts', 'label' => 'Notice bar (optional)', 'type' => 'text', 'max' => 200, 'default' => '', 'help' => 'Small strip under the header, e.g. a privacy note.'],
+        'placeholder'      => ['group' => 'Texts', 'label' => 'Input placeholder', 'type' => 'text', 'max' => 80, 'default' => 'Type your message…'],
+        'form_title'       => ['group' => 'Texts', 'label' => 'Details form title', 'type' => 'text', 'max' => 100, 'default' => 'Let us know how to reach you'],
+        'launcher_label'   => ['group' => 'Texts', 'label' => 'Launcher label (optional)', 'type' => 'text', 'max' => 40, 'default' => '', 'help' => 'Shows a pill next to the round button, e.g. "Chat with us".'],
+
+        // ---- Colours
+        'brand_color'      => ['group' => 'Colours', 'label' => 'Brand colour', 'type' => 'color', 'default' => '#6A36AE', 'col' => true, 'help' => 'Launcher, header and visitor bubbles.'],
+        'accent_color'     => ['group' => 'Colours', 'label' => 'Gradient colour (optional)', 'type' => 'color', 'optional' => true, 'default' => '', 'help' => 'Leave empty for a solid brand colour.'],
+        'text_on_brand'    => ['group' => 'Colours', 'label' => 'Text on brand colour', 'type' => 'color', 'default' => '#FFFFFF'],
+        'panel_bg'         => ['group' => 'Colours', 'label' => 'Panel background', 'type' => 'color', 'default' => '#FFFFFF'],
+        'panel_text'       => ['group' => 'Colours', 'label' => 'Panel text', 'type' => 'color', 'default' => '#1F1B2D'],
+        'agent_bubble_bg'  => ['group' => 'Colours', 'label' => 'Agent bubble background', 'type' => 'color', 'default' => '#F1EEF7'],
+        'agent_bubble_text'=> ['group' => 'Colours', 'label' => 'Agent bubble text', 'type' => 'color', 'default' => '#1F1B2D'],
+        'online_color'     => ['group' => 'Colours', 'label' => 'Online dot', 'type' => 'color', 'default' => '#7CB342'],
+        'away_color'       => ['group' => 'Colours', 'label' => 'Away dot', 'type' => 'color', 'default' => '#F5A524'],
+        'badge_color'      => ['group' => 'Colours', 'label' => 'Unread badge', 'type' => 'color', 'default' => '#E5484D'],
+
+        // ---- Layout & launcher
+        'position'         => ['group' => 'Layout', 'label' => 'Position', 'default' => 'right', 'col' => true] + $sel(['right' => 'Bottom right', 'left' => 'Bottom left']),
+        'offset_x'         => ['group' => 'Layout', 'label' => 'Side offset (px)', 'type' => 'int', 'min' => 0, 'max' => 200, 'default' => 20],
+        'offset_y'         => ['group' => 'Layout', 'label' => 'Bottom offset (px)', 'type' => 'int', 'min' => 0, 'max' => 300, 'default' => 20],
+        'panel_width'      => ['group' => 'Layout', 'label' => 'Panel width (px)', 'type' => 'int', 'min' => 300, 'max' => 480, 'default' => 370],
+        'panel_height'     => ['group' => 'Layout', 'label' => 'Panel height (px)', 'type' => 'int', 'min' => 400, 'max' => 760, 'default' => 580],
+        'radius'           => ['group' => 'Layout', 'label' => 'Corner radius (px)', 'type' => 'int', 'min' => 0, 'max' => 28, 'default' => 16],
+        'launcher_size'    => ['group' => 'Layout', 'label' => 'Launcher size (px)', 'type' => 'int', 'min' => 44, 'max' => 80, 'default' => 60],
+        'launcher_icon'    => ['group' => 'Layout', 'label' => 'Launcher icon', 'default' => 'chat'] + $sel(['chat' => 'Chat bubble', 'dots' => 'Bubble with dots', 'help' => 'Question mark', 'headset' => 'Headset', 'image' => 'Custom image (URL below)']),
+        'launcher_image'   => ['group' => 'Layout', 'label' => 'Launcher image URL', 'type' => 'url', 'default' => ''],
+        'z_index'          => ['group' => 'Layout', 'label' => 'z-index', 'type' => 'int', 'min' => 1, 'max' => 2147483647, 'default' => 2147483000],
+
+        // ---- Branding
+        'logo_url'         => ['group' => 'Branding', 'label' => 'Header logo / avatar URL', 'type' => 'url', 'default' => ''],
+        'font_family'      => ['group' => 'Branding', 'label' => 'Font', 'type' => 'font', 'default' => 'system', 'help' => '"system", "inherit" (use the website\'s font) or a font name such as Poppins, sans-serif.'],
+        'agent_name_mode'  => ['group' => 'Branding', 'label' => 'Agent name shown to visitors', 'default' => 'agent'] + $sel(['agent' => "Agent's own display name", 'brand' => 'One shared name (below)', 'none' => 'No name']),
+        'brand_agent_name' => ['group' => 'Branding', 'label' => 'Shared agent name', 'type' => 'text', 'max' => 60, 'default' => 'Support team'],
+
+        // ---- Behaviour
+        'ask_details'      => ['group' => 'Behaviour', 'label' => 'Ask visitor details', 'default' => 'optional', 'col' => true] + $sel(['off' => 'Off', 'optional' => 'Optional (after first message)', 'required' => 'Required (before first message)']),
+        'sound'            => ['group' => 'Behaviour', 'label' => 'Play a sound for agent replies', 'default' => 'on'] + $sel(['on' => 'On', 'off' => 'Off']),
+
+        // ---- Advanced
+        'custom_css'       => ['group' => 'Advanced', 'label' => 'Custom CSS', 'type' => 'css', 'max' => 8000, 'default' => '', 'help' => 'Injected inside the widget\'s Shadow DOM only, so it cannot affect the website. Classes: .launcher .panel .hd .msg .msg.v .msg.a .ft'],
+    ];
+}
+
+/** Validate one submitted value against its field definition. */
+function widget_field_value(array $f, $raw)
+{
+    $type = $f['type'] ?? 'text';
+    $raw = is_string($raw) ? $raw : (is_scalar($raw) ? (string)$raw : '');
+    switch ($type) {
+        case 'color':
+            $raw = trim($raw);
+            if ($raw === '' && !empty($f['optional'])) {
+                return '';
+            }
+            return valid_color($raw) ? strtoupper($raw) : $f['default'];
+        case 'int':
+            if (!is_numeric(trim($raw))) {
+                return $f['default'];
+            }
+            return max($f['min'], min($f['max'], (int)$raw));
+        case 'select':
+            return array_key_exists($raw, $f['options']) ? $raw : $f['default'];
+        case 'url':
+            $raw = trim($raw);
+            return ($raw === '' || (preg_match('~^https?://~i', $raw) && filter_var($raw, FILTER_VALIDATE_URL))) ? mb_substr($raw, 0, 500) : '';
+        case 'font':
+            $raw = trim(preg_replace('/[^A-Za-z0-9 ,\'"\-_]/', '', $raw) ?? '');
+            return $raw === '' ? 'system' : mb_substr($raw, 0, 120);
+        case 'css':
+            // Rendered with textContent inside the shadow root; strip anything
+            // that could close the style element or pull remote code.
+            $raw = str_ireplace(['</style', '<script', '@import', 'expression('], '', clean_text($raw));
+            return mb_substr($raw, 0, $f['max']);
+        case 'textarea':
+            return mb_substr(clean_text($raw), 0, $f['max']);
+        default:
+            return clean_line($raw, $f['max'] ?? 200);
+    }
+}
+
+/** Full, validated widget settings for a project row (columns + theme_json + defaults). */
+function project_widget_settings(array $project): array
+{
+    $theme = json_decode((string)($project['theme_json'] ?? ''), true);
+    $theme = is_array($theme) ? $theme : [];
+    $out = [];
+    foreach (widget_fields() as $k => $f) {
+        $val = !empty($f['col']) ? ($project[$k] ?? null) : ($theme[$k] ?? null);
+        $out[$k] = $val === null ? $f['default'] : widget_field_value($f, $val);
+    }
+    return $out;
+}
+
+/** Split submitted values into [columns, theme_json]. */
+function widget_settings_from_input(array $input): array
+{
+    $cols = [];
+    $theme = [];
+    foreach (widget_fields() as $k => $f) {
+        $v = widget_field_value($f, $input[$k] ?? $f['default']);
+        if (!empty($f['col'])) {
+            $cols[$k] = $v;
+        } else {
+            $theme[$k] = $v;
+        }
+    }
+    return [$cols, json_encode($theme, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)];
+}
+
+/** Settings sent to the widget (strips nothing secret – there is nothing secret in here). */
+function public_widget_config(array $project, bool $online): array
+{
+    $s = project_widget_settings($project);
+    $s['online'] = $online;
+    return $s;
+}
+
+/** Is at least one admin, or an agent assigned to the project, active and not away? */
+function project_online(int $projectId): bool
+{
+    $sql = "SELECT 1 FROM users u
+            WHERE u.is_away = 0
+              AND u.last_seen_at >= (UTC_TIMESTAMP() - INTERVAL 120 SECOND)
+              AND (u.role = 'admin' OR EXISTS (
+                    SELECT 1 FROM project_users pu WHERE pu.project_id = ? AND pu.user_id = u.id))
+            LIMIT 1";
+    return (bool)q($sql, [$projectId])->fetchColumn();
+}
+
+/** Name shown to the visitor for an agent message, per project setting. */
+function visible_agent_name(array $settings, ?string $agentName): ?string
+{
+    return match ($settings['agent_name_mode']) {
+        'brand' => $settings['brand_agent_name'],
+        'none'  => null,
+        default => $agentName,
+    };
+}
+
+function embed_snippet(array $project): string
+{
+    return '<script src="' . base_url('widget.min.js') . '?v=' . APP_VERSION . '"' . "\n"
+        . '        data-key="' . $project['public_key'] . '"' . "\n"
+        . '        async></script>';
+}

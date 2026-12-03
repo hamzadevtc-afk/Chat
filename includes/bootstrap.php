@@ -1,0 +1,31 @@
+<?php
+/**
+ * Loaded first by every entry point: error handling, config, DB, helpers.
+ */
+declare(strict_types=1);
+
+define('APP_ROOT', dirname(__DIR__));
+define('APP_VERSION', '1.0.0');
+
+ini_set('display_errors', '0');
+ini_set('log_errors', '1');
+if (!is_dir(APP_ROOT . '/logs')) {
+    @mkdir(APP_ROOT . '/logs', 0750, true);
+}
+ini_set('error_log', APP_ROOT . '/logs/php-error.log');
+date_default_timezone_set('UTC');
+mb_internal_encoding('UTF-8');
+
+$cfgFile = APP_ROOT . '/config.php';
+if (!is_file($cfgFile)) {
+    http_response_code(500);
+    exit('Missing config.php. Copy config.sample.php to config.php and fill in your database details.');
+}
+$GLOBALS['CONFIG'] = require $cfgFile;
+if (!empty($GLOBALS['CONFIG']['debug'])) {
+    ini_set('display_errors', '1');
+    error_reporting(E_ALL);
+}
+
+require __DIR__ . '/db.php';
+require __DIR__ . '/helpers.php';
