@@ -189,7 +189,7 @@ function purge_expired_trash(): int
         return 0;
     }
     $age = 'deleted_at IS NOT NULL AND deleted_at < (UTC_TIMESTAMP() - INTERVAL ' . $days . ' DAY)';
-    $ids = q("SELECT id FROM conversations WHERE $age LIMIT 1000")->fetchAll(PDO::FETCH_COLUMN);
+    $ids = q("SELECT id FROM conversations WHERE $age LIMIT 200")->fetchAll(PDO::FETCH_COLUMN);
     $n = 0;
     foreach ($ids as $id) {
         // Re-check the age: it may have been restored (or re-deleted) since the SELECT.

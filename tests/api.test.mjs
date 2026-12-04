@@ -206,6 +206,32 @@ test('replying over a colleague\'s assignment needs force; retries after delete 
   assert.equal(+one(E.cfg, `SELECT COUNT(*) n FROM messages WHERE conversation_id=${cid} AND sender='agent'`).n, 2);
 });
 
+test('owner warning: not for admins, once per acknowledgement, not when the owner is away', async () => {
+  const v = new Visitor(base, E.keys.Alpha, ORIGIN, '10.9.0.5');
+  await v.send('owner rules');
+  const cid = +one(E.cfg, `SELECT id FROM conversations WHERE visitor_token='${v.token}'`).id;
+  await sam.api('reply', { conversation_id: cid, body: 'mine now', client_id: 'r3-sam-0001' }, 'POST');
+  assert.equal((await admin.api('reply', { conversation_id: cid, body: 'admin note', client_id: 'r3-adm-0001' }, 'POST')).status, 200);
+  assert.equal((await kim.api('reply', { conversation_id: cid, body: 'k1', client_id: 'r3-kim-0001' }, 'POST')).status, 409);
+  assert.equal((await kim.api('reply', { conversation_id: cid, body: 'k1', client_id: 'r3-kim-0001', ack_owner: 1 }, 'POST')).status, 200);
+  assert.equal((await kim.api('reply', { conversation_id: cid, body: 'k2', client_id: 'r3-kim-0002', ack_owner: 1 }, 'POST')).status, 200);
+  sql(E.cfg, "UPDATE users SET is_away=1 WHERE name='Sam Agent'");
+  assert.equal((await kim.api('reply', { conversation_id: cid, body: 'k3', client_id: 'r3-kim-0003' }, 'POST')).status, 200);
+  sql(E.cfg, "UPDATE users SET is_away=0 WHERE name='Sam Agent'");
+});
+
+test('a lost first-send response retried after an agent replied finds the same conversation', async () => {
+  const v = new Visitor(base, E.keys.Alpha, ORIGIN, '10.9.0.6');
+  const r1 = await v.send('lost response', { client_id: 'r3-lost-0001' });
+  const cid = +one(E.cfg, `SELECT id FROM conversations WHERE visitor_token='${r1.json.token}'`).id;
+  await sam.api('reply', { conversation_id: cid, body: 'hello?', client_id: 'r3-sam-0002' }, 'POST');
+  const retry = new Visitor(base, E.keys.Alpha, ORIGIN, '10.9.0.6'); // never got the token
+  const r2 = await retry.send('lost response', { client_id: 'r3-lost-0001' });
+  assert.equal(r2.json.duplicate, true);
+  assert.equal(r2.json.token, r1.json.token);
+  assert.equal(+one(E.cfg, "SELECT COUNT(*) n FROM messages WHERE client_id='r3-lost-0001'").n, 1);
+});
+
 test('removing an agent from a project releases their conversations', async () => {
   const v = new Visitor(base, E.keys.Alpha, ORIGIN, '10.9.0.3');
   await v.send('assign me');

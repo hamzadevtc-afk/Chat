@@ -172,7 +172,7 @@ try {
                                       (SELECT m.body FROM messages m WHERE m.id = c.last_visitor_message_id) AS body
                                FROM conversations c JOIN projects p ON p.id = c.project_id
                                WHERE c.project_id IN ($ph) AND c.deleted_at IS NULL AND c.last_visitor_message_id > ?
-                               ORDER BY c.last_visitor_message_id DESC LIMIT 5", [...$pids, (int)$since])->fetchAll();
+                               ORDER BY c.last_visitor_message_id DESC LIMIT 20", [...$pids, (int)$since])->fetchAll();
                     foreach ($rows as $r) {
                         $alerts[] = [
                             'conversation_id' => (int)$r['id'],
@@ -348,6 +348,7 @@ try {
             }
             $lastSeen = (int)($in['last_seen_id'] ?? 0);
             $force = ($in['force'] ?? '0') === '1';
+            $ackOwner = ($in['ack_owner'] ?? '0') === '1';
 
             // A retry of a reply that was already stored answers with the stored copy, even if the
             // conversation was closed or deleted in the meantime (the reply did get saved).
@@ -359,7 +360,7 @@ try {
                     json_ok(['message' => agent_message_out($dup), 'duplicate' => true]);
                 }
             }
-            $result = tx(function () use ($u, $cid, $body, $clientId, $lastSeen, $force) {
+            $result = tx(function () use ($u, $cid, $body, $clientId, $lastSeen, $force, $ackOwner) {
                 $c = conversation_for($u, $cid, false, true); // row lock serialises concurrent replies
                 if ($clientId !== '') {
                     $dup = q('SELECT m.*, us.name AS agent_name FROM messages m LEFT JOIN users us ON us.id = m.user_id
@@ -377,9 +378,15 @@ try {
                             return ['conflict' => $others];
                         }
                     }
-                    // Owned by a colleague: warn instead of answering over them.
-                    if ($c['assigned_user_id'] !== null && (int)$c['assigned_user_id'] !== (int)$u['id']) {
-                        return ['conflict' => [], 'assigned_to' => user_name((int)$c['assigned_user_id'])];
+                    // Owned by a colleague who is online right now: warn once instead of answering over them.
+                    // Not for admins, not for closed chats, not when the owner is away/offline, and not
+                    // after the agent acknowledged it (ack_owner=1, sent by "Send anyway").
+                    if (!$ackOwner && !is_admin($u) && $c['status'] === 'open' && $c['assigned_user_id'] !== null && (int)$c['assigned_user_id'] !== (int)$u['id']) {
+                        $owner = q('SELECT name FROM users WHERE id = ? AND is_away = 0 AND last_seen_at >= (UTC_TIMESTAMP() - INTERVAL 2 MINUTE)',
+                            [$c['assigned_user_id']])->fetchColumn();
+                        if ($owner !== false) {
+                            return ['conflict' => [], 'assigned_to' => $owner];
+                        }
                     }
                 }
                 $firstReply = !q("SELECT 1 FROM messages WHERE conversation_id = ? AND sender = 'agent' AND user_id = ? LIMIT 1", [$cid, $u['id']])->fetchColumn();

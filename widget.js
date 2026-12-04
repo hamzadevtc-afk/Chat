@@ -25,9 +25,9 @@
   var C = null, online = true, isOpen = false;
   var token = get('t'), readId = +get('r') || 0, lastId = 0, firstId = 0, agentRead = 0;
   var vName = get('n') || '', vEmail = get('e') || '', skipped = get('s') === '1';
-  var seen = {}, agentIds = [], pending = null, formRequired = false, failed = [];
+  var seen = {}, agentIds = [], pending = [], formRequired = false, failed = [];
   var timer = 0, fails = 0, inflight = false, loaded = false, more = false, grTimer = 0;
-  var firstBusy = false, waiting = [], retryT = 0, retries = 0;
+  var outbox = [], sending = false, retryT = 0, retries = 0;
   var MOBILE = function () { return window.innerWidth <= 480; };
 
   /* ---------- helpers ---------- */
@@ -272,11 +272,7 @@
     if (off) off.hidden = ok || (fails < 1 && navigator.onLine !== false);
     if (ok && failed.length) retryFailed();
   }
-  function retryFailed() {
-    clearTimeout(retryT);
-    var f = failed; failed = [];
-    f.forEach(function (x) { doSend(x.text, x.row, x.cid); });
-  }
+  function retryFailed() { clearTimeout(retryT); pump(); }
   function scheduleRetry() {
     clearTimeout(retryT);
     retries++;
@@ -500,7 +496,7 @@
     form.hidden = true;
     if (PREVIEW) return;
     if (token) req('identify', { token: token, name: vName, email: vEmail }, function () {});
-    if (pending) { var t = pending; pending = null; submitText(t); }
+    var t = pending; pending = []; t.forEach(function (x) { submitText(x); }); // every held message, in order
   }
 
   /* ---------- sending ---------- */
@@ -510,45 +506,67 @@
     if (!text) return;
     unlockAudio();
     if (PREVIEW) { addMsg({ sender: 'visitor', body: text }); return; }
-    if (needForm()) { pending = text; showForm(true); return; }
+    if (needForm()) { pending.push(text); showForm(true); return; }
     var row = addMsg({ sender: 'visitor', body: text });
     doSend(text, row, cid());
   }
-  /* The same client id is reused on every retry, so the server stores the message once. */
+  /*
+   * Outbox: one message in flight at a time, in the order typed. This keeps the order on the
+   * server, makes the first message create the conversation before any other is sent, and the
+   * same client id is reused on every retry, so the server stores each message once.
+   */
   function doSend(text, row, id) {
-    var tm = row.lastChild;
     row.className = 'msg v p';
     row.onclick = null;
-    tm.textContent = 'Sending\u2026';
-    if (!token && firstBusy) { waiting.push([text, row, id]); return; }
-    var isFirst = !token;
-    if (isFirst) firstBusy = true;
-    function next() {
-      if (!isFirst) return;
-      firstBusy = false;
-      var w = waiting; waiting = [];
-      w.forEach(function (x) { doSend(x[0], x[1], x[2]); });
+    row.lastChild.textContent = 'Sending\u2026';
+    // A retry (tap) of a failed message, or a new one: either way earlier failed messages go first.
+    failed = failed.filter(function (f) { return f.row !== row; });
+    outbox.push([text, row, id]);
+    pump();
+  }
+  function showFailed(r, t, i, err) {
+    r.className = 'msg v f';
+    r.lastChild.textContent = err === 'rate_limited' ? 'Too many messages \u2014 tap to retry' : err === 'network' ? 'Not sent \u2014 will retry when you\'re back online' : 'Not sent \u2014 tap to retry';
+    r.onclick = function () { doSend(t, r, i); };
+    if (err === 'network') failed.push({ text: t, row: r, cid: i });
+  }
+  function pump() {
+    if (sending) return;
+    if (failed.length) { // earlier messages that failed go before anything newer
+      outbox = failed.map(function (f) { return [f.text, f.row, f.cid]; }).concat(outbox);
+      failed = [];
+      clearTimeout(retryT);
     }
+    if (!outbox.length) return;
+    sending = true;
+    var x = outbox.shift(), text = x[0], row = x[1], id = x[2], tm = row.lastChild;
+    row.className = 'msg v p'; row.onclick = null; tm.textContent = 'Sending\u2026';
+    function done() { sending = false; pump(); }
     req('send', {
       token: token || '', body: text, name: vName, email: vEmail, client_id: id,
       page_url: location.href.slice(0, 1000), referrer: document.referrer.slice(0, 1000)
     }, function (err, j) {
       if (err === 'email_required' || err === 'details_required') {
-        firstBusy = false; waiting.forEach(function (x) { x[1].remove(); }); waiting = []; // re-sent after the form
+        // Hold this message and every one behind it; all are sent, in order, after the form.
         row.remove();
-        pending = text;
+        pending = [text].concat(outbox.map(function (o) { o[1].remove(); return o[0]; }), pending);
+        outbox = [];
         if (err === 'email_required') { online = false; renderState(); }
         showForm(true);
-        return;
+        return done();
       }
       if (err) {
-        row.className = 'msg v f';
-        tm.textContent = err === 'rate_limited' ? 'Too many messages \u2014 tap to retry' : err === 'network' ? 'Not sent \u2014 will retry when you\'re back online' : 'Not sent \u2014 tap to retry';
-        row.onclick = function () { doSend(text, row, id); };
-        if (err === 'network') { failed.push({ text: text, row: row, cid: id }); scheduleRetry(); }
+        showFailed(row, text, id, err);
+        if (err === 'network') {
+          // The connection is down: everything behind it waits too, so the order is kept on retry.
+          outbox.forEach(function (o) { showFailed(o[1], o[0], o[2], err); });
+          outbox = [];
+          scheduleRetry();
+          sending = false;
+          return; // restarted by the backoff timer, the 'online' event, or the next message
+        }
         if (err === 'not_found') { token = null; put('t', null); }
-        next();
-        return;
+        return done();
       }
       retries = 0;
       var first = !token;
@@ -562,8 +580,8 @@
         tm._t = fmt(j.message.created_at); status(row);
       }
       if (C.ask_details === 'optional' && !vEmail && !skipped && form.hidden) showForm(false);
-      next();
       if (first) poll(); else schedule();
+      done();
     });
   }
 

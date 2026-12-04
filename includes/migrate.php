@@ -180,9 +180,11 @@ function migrate_v3(): void
     foreach ($rows as $r) {
         $type = stripos((string)$r['body'], 'reopen') !== false ? 'reopened' : (stripos((string)$r['body'], 'closed') !== false ? 'closed' : null);
         $actor = $r['name'] ?? (preg_match('/ by (.+)$/', (string)$r['body'], $mm) ? mb_substr($mm[1], 0, 100) : null);
+        db()->beginTransaction(); // move = insert + delete, all or nothing
         q('INSERT INTO conversation_events (conversation_id, user_id, actor_name, type, detail, created_at) VALUES (?, ?, ?, ?, ?, ?)',
             [$r['conversation_id'], $r['user_id'], $actor, $type ?? 'note', $type ? null : mb_substr((string)$r['body'], 0, 255), $r['created_at']]);
         q('DELETE FROM messages WHERE id = ?', [$r['id']]);
+        db()->commit();
     }
     if (!index_exists('conversations', 'idx_alert')) {
         db()->exec('ALTER TABLE conversations ADD KEY idx_alert (project_id, deleted_at, last_visitor_message_id)');

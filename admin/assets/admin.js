@@ -263,8 +263,11 @@
       if (Inbox.viewing() === id && !document.hidden && document.hasFocus()) return true;
       try { var f = JSON.parse(store(FOCUS) || 'null'); return !!f && f.c === id && Date.now() - f.t < 12000; } catch (e) { return false; }
     }
+    function dropFocus() { try { var f = JSON.parse(store(FOCUS) || 'null'); if (f && f.c === Inbox.viewing()) store(FOCUS, null); } catch (e) {} }
     setInterval(noteFocus, 4000);
     window.addEventListener('focus', noteFocus);
+    window.addEventListener('blur', dropFocus); // stop suppressing alerts as soon as the agent looks away
+    document.addEventListener('visibilitychange', function () { if (document.hidden) dropFocus(); else noteFocus(); });
     function withLock(fn) {
       if (navigator.locks && navigator.locks.request) return navigator.locks.request('lc-alerts-' + ME.id, function () { return fn(); });
       return Promise.resolve().then(fn);
@@ -753,7 +756,7 @@
       if (S.conv === id && V.thread) { root.classList.add('has-conv'); return; }
       S.gen++;
       S.conv = id; S.data = null; S.lastId = 0; S.lastEvent = 0; S.oldestId = 0; S.moreBefore = false;
-      S.items = []; S.ids = {}; S.pending = {};
+      S.items = []; S.ids = {}; S.pending = {}; S.ackOwner = false;
       clearTimeout(S.msgTimer);
       syncUrl();
       Object.keys(rows).forEach(function (k) {
@@ -1067,7 +1070,7 @@
         if (rows[id]) { rows[id].classList.remove('unread'); rows[id]._badge.hidden = true; }
       }, function (e) {
         if (gen !== S.gen) return;
-        if (e.message === 'not_found') {
+        if (e.message === 'not_found' || e.message === 'deleted') { // gone, or moved to Trash by an admin
           toast(errText(e), 'error');
           if (rows[id]) { rows[id].remove(); delete rows[id]; }
           closeView();
@@ -1130,7 +1133,9 @@
       }
       Heartbeat.stopTyping();
       var convId = S.conv, gen = S.gen;
-      api('reply', { conversation_id: convId, body: text, client_id: cid, last_seen_id: S.lastId, force: force ? 1 : 0 }, 'POST').then(function (j) {
+      api('reply', { conversation_id: convId, body: text, client_id: cid, last_seen_id: S.lastId, force: force ? 1 : 0, ack_owner: S.ackOwner ? 1 : 0 }, 'POST').then(function (j) {
+        // Sent: a draft saved by an earlier failed attempt of this text must not come back.
+        if (store('lc_draft_' + convId) === text) store('lc_draft_' + convId, null);
         if (gen !== S.gen) return;
         // Keep the bubble until the incremental load brings the stored message (matched by client_id).
         // Not touching S.lastId here: a visitor message stored just before this reply must still load.
@@ -1151,7 +1156,7 @@
           var why = by ? by + ' replied while you were typing. Read their reply first — your message was not sent.'
             : (owner || 'Another agent') + ' is handling this conversation. Your message was not sent.';
           showBanner('warn', 'users', why, [
-            { label: 'Send anyway', cls: 'primary sm', fn: function () { V.banner.hidden = true; if (V.input) { V.input.value = ''; grow(); } var c2 = uid(); S.pending[c2] = { text: text, node: pendingNode(text) }; V.list.appendChild(S.pending[c2].node); scrollBottom(); sendReply(true, c2); } },
+            { label: 'Send anyway', cls: 'primary sm', fn: function () { V.banner.hidden = true; if (!by) S.ackOwner = true; if (V.input) { V.input.value = ''; grow(); } var c2 = uid(); S.pending[c2] = { text: text, node: pendingNode(text) }; V.list.appendChild(S.pending[c2].node); scrollBottom(); sendReply(true, c2); } },
             { label: 'Dismiss', fn: function () { V.banner.hidden = true; } }
           ]);
           loadMessages(false);

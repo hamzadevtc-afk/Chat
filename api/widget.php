@@ -204,7 +204,9 @@ function action_send(array $project, array $settings): never
     if (!$conv && $clientId !== null) {
         // Serialise retries of the same first message (no token yet) so they can't create two conversations.
         // Released automatically when the request's connection closes.
-        q('SELECT GET_LOCK(?, 10)', ['lc_first_' . $pid . '_' . $clientId]);
+        if (!(int)q('SELECT GET_LOCK(?, 10)', ['lc_first_' . $pid . '_' . $clientId])->fetchColumn()) {
+            json_err('busy', 503); // never continue unserialised; the widget retries with the same client id
+        }
     }
 
     // Idempotency: a retry of a message the server already stored returns the stored copy.
@@ -216,7 +218,7 @@ function action_send(array $project, array $settings): never
             : q("SELECT m.*, c.visitor_token FROM messages m JOIN conversations c ON c.id = m.conversation_id
                  WHERE m.client_id = ? AND m.sender = 'visitor' AND c.project_id = ? AND c.ip_address <=> ? AND c.deleted_at IS NULL
                    AND c.created_at >= (UTC_TIMESTAMP() - INTERVAL 15 MINUTE)
-                   AND NOT EXISTS (SELECT 1 FROM messages m2 WHERE m2.conversation_id = c.id AND m2.id <> m.id)
+                   AND NOT EXISTS (SELECT 1 FROM messages m2 WHERE m2.conversation_id = c.id AND m2.sender = 'visitor' AND m2.id <> m.id)
                  ORDER BY m.id DESC LIMIT 1",
                 [$clientId, $pid, $ip])->fetch();
         if ($dup) {

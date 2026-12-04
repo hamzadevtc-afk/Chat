@@ -41,6 +41,9 @@ async function agentContext(email, opts = {}) {
   return { ctx, page: p };
 }
 async function visitorPage(opts = {}) {
+  // Every test visitor comes from 127.0.0.1: move earlier test chats out of the
+  // "5 new chats per IP per hour" anti-spam window so tests don't throttle each other.
+  sql(E.cfg, 'UPDATE conversations SET created_at = created_at - INTERVAL 2 HOUR');
   const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 }, ...opts });
   const p = await ctx.newPage();
   watch(p, 'visitor');
@@ -48,6 +51,8 @@ async function visitorPage(opts = {}) {
   await p.waitForSelector('lc-chat-widget', { state: 'attached' });
   return { ctx, page: p, w: (sel, o) => p.locator('lc-chat-widget').locator(sel, o) };
 }
+// "6:48 PM · Sent" (a plain 'Sent' would also match "Not sent": Playwright text match is case-insensitive)
+const SENT = /· (Sent|Seen)$/;
 const convOf = msg => +one(E.cfg, `SELECT conversation_id c FROM messages WHERE body='${msg}' ORDER BY id DESC LIMIT 1`).c;
 
 before(async () => {
@@ -105,7 +110,7 @@ test('multi-agent real-time: alerts once per agent (not per tab), presence, typi
   await v.w('.launcher').click();
   await v.w('textarea').fill('Hello, I need help with my invoice');
   await v.w('textarea').press('Enter');
-  await v.w('.msg.v .tm', { hasText: 'Sent' }).first().waitFor();
+  await v.w('.msg.v .tm', { hasText: SENT }).first().waitFor();
   assert.match(await v.w('.msg.v .tm').last().innerText(), /Sent/);
   const cid = convOf('Hello, I need help with my invoice');
 
@@ -161,7 +166,7 @@ test('visitor offline: message is kept, retried automatically, stored once', asy
   await v.w('.launcher').click();
   await v.w('textarea').fill('first, online');
   await v.w('textarea').press('Enter');
-  await v.w('.msg.v .tm', { hasText: 'Sent' }).waitFor();
+  await v.w('.msg.v .tm', { hasText: SENT }).waitFor();
   await v.ctx.setOffline(true);
   await v.w('textarea').fill('typed while offline');
   await v.w('textarea').press('Enter');
@@ -171,7 +176,7 @@ test('visitor offline: message is kept, retried automatically, stored once', asy
   await v.page.screenshot({ path: join(ART, 'widget-offline.png') });
   await v.ctx.setOffline(false);
   await v.page.evaluate(() => window.dispatchEvent(new Event('online')));
-  await v.w('.msg.v .tm', { hasText: /Sent|Seen/ }).nth(1).waitFor({ timeout: 15000 });
+  await v.w('.msg.v .tm', { hasText: SENT }).nth(1).waitFor({ timeout: 15000 });
   assert.equal(await v.w('.msg.v.f').count(), 0);
   assert.equal(+one(E.cfg, "SELECT COUNT(*) n FROM messages WHERE body='typed while offline'").n, 1);
   // reload: history comes back from the server, not from localStorage
@@ -182,6 +187,7 @@ test('visitor offline: message is kept, retried automatically, stored once', asy
 });
 
 test('widget: a second message sent before the first returns stays in the same conversation, in order', async () => {
+  sql(E.cfg, "UPDATE users SET is_away=0, last_seen_at=UTC_TIMESTAMP() WHERE email='sam@example.test'"); // an agent is online
   const v = await visitorPage();
   let first = true;
   await v.ctx.route('**/api/widget.php?action=send', async route => {
@@ -193,10 +199,51 @@ test('widget: a second message sent before the first returns stays in the same c
   await v.w('textarea').press('Enter');
   await v.w('textarea').fill('quick two');
   await v.w('textarea').press('Enter');
-  await v.w('.msg.v .tm', { hasText: 'Sent' }).nth(1).waitFor({ timeout: 15000 });
+  await v.w('.msg.v .tm', { hasText: SENT }).nth(1).waitFor({ timeout: 15000 });
   assert.equal(convOf('quick one'), convOf('quick two'));
   const ids = sql(E.cfg, `SELECT body FROM messages WHERE body LIKE 'quick %' ORDER BY id`).map(r => r.body);
   assert.deepEqual(ids, ['quick one', 'quick two']);
+  await v.ctx.close();
+});
+
+test('widget: messages typed while the first one waits are all kept when the server asks for an email first', async () => {
+  sql(E.cfg, "UPDATE users SET is_away=0, last_seen_at=UTC_TIMESTAMP() WHERE email='sam@example.test'"); // an agent is online
+  const v = await visitorPage();
+  let first = true;
+  await v.ctx.route('**/api/widget.php?action=send', async route => {
+    if (!first) return route.continue();
+    first = false; // everyone went away between page load and the first message
+    await sleep(1500);
+    await route.fulfill({ status: 422, contentType: 'application/json', body: JSON.stringify({ ok: false, error: 'email_required' }) });
+  });
+  await v.w('.launcher').click();
+  for (const t of ['held one', 'held two', 'held three']) { await v.w('textarea').fill(t); await v.w('textarea').press('Enter'); }
+  await v.w('form.form input[type=email]').waitFor({ state: 'visible', timeout: 8000 });
+  await v.w('form.form input[type=email]').fill('held@example.test');
+  await v.w('form.form button[type=submit]').click();
+  await v.w('.msg.v .tm', { hasText: SENT }).nth(2).waitFor({ timeout: 15000 });
+  assert.deepEqual(sql(E.cfg, "SELECT body FROM messages WHERE body LIKE 'held %' ORDER BY id").map(r => r.body), ['held one', 'held two', 'held three']);
+  assert.equal(new Set(['held one', 'held two', 'held three'].map(convOf)).size, 1);
+  for (let i = consoleErrors.length - 1; i >= 0; i--) if (/visitor: .*status of 422/.test(consoleErrors[i])) consoleErrors.splice(i, 1);
+  await v.ctx.close();
+});
+
+test('widget: when the first message fails, the ones behind it keep their order', async () => {
+  sql(E.cfg, "UPDATE users SET is_away=0, last_seen_at=UTC_TIMESTAMP() WHERE email='sam@example.test'"); // an agent is online
+  const v = await visitorPage();
+  let first = true;
+  await v.ctx.route('**/api/widget.php?action=send', async route => {
+    if (!first) return route.continue();
+    first = false;
+    await sleep(1200);
+    await route.abort(); // network failure for the very first send
+  });
+  await v.w('.launcher').click();
+  await v.w('textarea').fill('order one'); await v.w('textarea').press('Enter');
+  await v.w('textarea').fill('order two'); await v.w('textarea').press('Enter');
+  await v.w('.msg.v .tm', { hasText: SENT }).nth(1).waitFor({ timeout: 20000 }); // automatic retry
+  assert.deepEqual(sql(E.cfg, "SELECT body FROM messages WHERE body LIKE 'order %' ORDER BY id").map(r => r.body), ['order one', 'order two']);
+  for (let i = consoleErrors.length - 1; i >= 0; i--) if (/visitor: .*ERR_FAILED/.test(consoleErrors[i])) consoleErrors.splice(i, 1);
   await v.ctx.close();
 });
 
@@ -205,7 +252,7 @@ test('dashboard: a visitor message stored just before the agent replies is not s
   await v.w('.launcher').click();
   await v.w('textarea').fill('race start');
   await v.w('textarea').press('Enter');
-  await v.w('.msg.v .tm', { hasText: 'Sent' }).waitFor();
+  await v.w('.msg.v .tm', { hasText: SENT }).waitFor();
   const cid = convOf('race start');
   const a = await agentContext('sam@example.test');
   await a.page.goto(E.server.url + '/admin/inbox.php?c=' + cid);
@@ -217,7 +264,7 @@ test('dashboard: a visitor message stored just before the agent replies is not s
   await sleep(800);
   await v.w('textarea').fill('race middle');
   await v.w('textarea').press('Enter');
-  await v.w('.msg.v .tm', { hasText: 'Sent' }).nth(1).waitFor();
+  await v.w('.msg.v .tm', { hasText: SENT }).nth(1).waitFor();
   await a.ctx.unrouteAll({ behavior: 'ignoreErrors' });
   // drop only the console lines caused by the requests this test blocked on purpose
   for (let i = consoleErrors.length - 1; i >= errMark; i--) if (/ERR_FAILED/.test(consoleErrors[i])) consoleErrors.splice(i, 1);
@@ -236,7 +283,7 @@ test('delete → confirmation dialog → Trash → Undo; purge needs typed confi
   await v.w('.launcher').click();
   await v.w('textarea').fill('please do not lose this');
   await v.w('textarea').press('Enter');
-  await v.w('.msg.v .tm', { hasText: 'Sent' }).waitFor();
+  await v.w('.msg.v .tm', { hasText: SENT }).waitFor();
   const cid = convOf('please do not lose this');
   const a = await agentContext('admin@example.test');
   await a.page.goto(E.server.url + '/admin/inbox.php?c=' + cid);
