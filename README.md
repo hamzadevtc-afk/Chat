@@ -33,7 +33,7 @@ everything about each project's widget customisable from the dashboard.
 The embed code looks like:
 
 ```html
-<script src="https://chat.yourdomain.com/widget.min.js?v=2.0.0"
+<script src="https://chat.yourdomain.com/widget.min.js?v=2.1.0"
         data-key="pk_3f9a1c7e5b2d8a6f4c0e9b1d"
         async></script>
 ```

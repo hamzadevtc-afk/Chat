@@ -14,6 +14,29 @@
   function store(k, v) {
     try { if (v === undefined) return localStorage.getItem(k); if (v === null) localStorage.removeItem(k); else localStorage.setItem(k, String(v)); } catch (e) { return null; }
   }
+  /* Timers that keep running in background tabs. Browsers slow page timers in hidden tabs
+     to once a minute after a few minutes; timers inside a Web Worker are not slowed, so
+     alerts keep arriving on time while the agent works in another tab. */
+  var Tick = (function () {
+    var w = null, n = 0, cbs = {};
+    try {
+      var src = 'var t={};onmessage=function(e){var d=e.data;if(d.c){clearTimeout(t[d.c]);delete t[d.c];return}' +
+        't[d.i]=setTimeout(function(){delete t[d.i];postMessage(d.i)},d.ms)}';
+      w = new Worker(URL.createObjectURL(new Blob([src], { type: 'text/javascript' })));
+      w.onmessage = function (e) { var f = cbs[e.data]; delete cbs[e.data]; if (f) f(); };
+      w.onerror = function () { w = null; };
+    } catch (e) { w = null; }
+    return {
+      set: function (fn, ms) {
+        if (!w) return setTimeout(fn, ms);
+        var i = 't' + (++n); cbs[i] = fn; w.postMessage({ i: i, ms: ms }); return i;
+      },
+      clear: function (id) {
+        if (!id) return;
+        if (typeof id === 'string') { delete cbs[id]; if (w) w.postMessage({ c: id }); } else clearTimeout(id);
+      }
+    };
+  })();
   function uid() {
     var a = new Uint8Array(12);
     (window.crypto || window.msCrypto).getRandomValues(a);
@@ -241,6 +264,11 @@
     ['pointerdown', 'keydown'].forEach(function (ev) {
       document.addEventListener(ev, function first() { document.removeEventListener(ev, first, true); unlock(); }, true);
     });
+    // Ask for the one click up front, so the first alert in a background tab is not silent.
+    if (PREFS.sound && unlockBar && !(navigator.userActivation && navigator.userActivation.hasBeenActive)) {
+      var probe = context();
+      if (probe && probe.state !== 'running') unlockBar.hidden = false;
+    }
     var ub = $('[data-unlock-sound]');
     if (ub) ub.onclick = function () { unlock(); play(PREFS.tone, PREFS.volume); };
     return { play: play, unlock: unlock };
@@ -318,9 +346,10 @@
           deliver(fresh);
         });
       }
-      // A visible tab (where sound is usually unlocked and the agent is looking) gets the first chance;
-      // a background tab claims only if no visible tab did within one visible-tab poll interval.
-      if (document.hidden) setTimeout(claim, 5600); else claim();
+      // A visible tab (where the agent is looking) gets the first chance. A background tab waits
+      // only while some other tab of this dashboard is visible; otherwise it alerts at once.
+      var vis = +store('lc_vis_' + ME.id) || 0;
+      if (document.hidden && Date.now() - vis < 6000) Tick.set(claim, 3000); else claim();
     }
     return { handle: handle, since: function () { var m = mark(); return m === null ? '' : m; } };
   })();
@@ -420,9 +449,10 @@
   var Heartbeat = (function () {
     var timer = 0, inflight = false, again = false, typingUntil = 0, viewing = 0, last = null, nowTimer = 0, expired = false;
     function run() {
-      clearTimeout(timer);
+      Tick.clear(timer);
       if (inflight) { again = true; return; }
       inflight = true;
+      if (!document.hidden) store('lc_vis_' + ME.id, Date.now()); // a visible tab exists (see Notifier.handle)
       var p = { since: Notifier.since() };
       // Only a tab with a conversation open reports presence (per conversation, so other tabs
       // never make you "leave"); typing only counts while the tab is visible.
@@ -448,7 +478,7 @@
       }).then(function () {
         inflight = false;
         if (again) { again = false; return run(); }
-        timer = setTimeout(run, document.hidden ? 15000 : 5000);
+        timer = Tick.set(run, document.hidden ? 4000 : 2500);
       });
     }
     function now() { clearTimeout(nowTimer); nowTimer = setTimeout(run, 150); }
@@ -653,7 +683,7 @@
       S.listLoaded = false;
     }
     function loadList() {
-      clearTimeout(S.listTimer);
+      Tick.clear(S.listTimer);
       if (S.listBusy) { S.listAgain = true; return; }
       S.listBusy = true;
       var key = [S.project, S.status, S.q, S.limit].join('|');
@@ -667,7 +697,7 @@
         S.listBusy = false;
         busy(moreBtn, false);
         if (S.listAgain) { S.listAgain = false; return loadList(); }
-        S.listTimer = setTimeout(loadList, document.hidden ? 20000 : 5000);
+        S.listTimer = Tick.set(loadList, document.hidden ? 15000 : 4000);
       });
     }
     function listState(ic, text, retry) {
@@ -757,7 +787,7 @@
       S.gen++;
       S.conv = id; S.data = null; S.lastId = 0; S.lastEvent = 0; S.oldestId = 0; S.moreBefore = false;
       S.items = []; S.ids = {}; S.pending = {}; S.ackOwner = false;
-      clearTimeout(S.msgTimer);
+      Tick.clear(S.msgTimer);
       syncUrl();
       Object.keys(rows).forEach(function (k) {
         var on = +k === id;
@@ -771,7 +801,7 @@
     }
     function closeView() {
       S.gen++;
-      S.conv = 0; S.data = null; clearTimeout(S.msgTimer);
+      S.conv = 0; S.data = null; Tick.clear(S.msgTimer);
       Heartbeat.setViewing(0);
       root.classList.remove('has-conv');
       syncUrl();
@@ -834,7 +864,12 @@
       grow();
       if (!COARSE) V.input.focus();
     }
-    function grow() { if (!V.input) return; V.input.style.height = 'auto'; V.input.style.height = Math.min(V.input.scrollHeight + 2, 160) + 'px'; }
+    function grow() {
+      if (!V.input) return;
+      V.input.style.height = 'auto';
+      V.input.style.height = Math.min(V.input.scrollHeight + 2, 160) + 'px';
+      V.input.style.overflowY = V.input.scrollHeight + 2 > 160 ? 'auto' : 'hidden';
+    }
 
     function renderHeader() {
       var c = S.data, mine = c.assigned_user_id === ME.id;
@@ -1083,8 +1118,8 @@
         S.msgBusy = false;
         if (gen !== S.gen) { if (S.conv) loadMessages(true); return; } // switched while loading → load the new one now
         if (S.msgAgain) { S.msgAgain = false; return loadMessages(false); }
-        clearTimeout(S.msgTimer);
-        if (S.conv) S.msgTimer = setTimeout(function () { loadMessages(!S.data); }, document.hidden ? 10000 : 3000);
+        Tick.clear(S.msgTimer);
+        if (S.conv) S.msgTimer = Tick.set(function () { loadMessages(!S.data); }, document.hidden ? 8000 : 2000);
       });
     }
 

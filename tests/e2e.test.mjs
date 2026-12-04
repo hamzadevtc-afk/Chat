@@ -313,6 +313,7 @@ test('delete → confirmation dialog → Trash → Undo; purge needs typed confi
   await v.w('textarea').press('Enter');
   await v.w('.msg.v .tm', { hasText: SENT }).waitFor();
   const cid = convOf('please do not lose this');
+  await v.ctx.close(); // a widget still polling a deleted chat gets a (correct) 404, which the console check would flag
   const a = await agentContext('admin@example.test');
   await a.page.goto(E.server.url + '/admin/inbox.php?c=' + cid);
   await a.page.locator('.tm.visitor', { hasText: 'please do not lose this' }).waitFor();
@@ -344,7 +345,7 @@ test('delete → confirmation dialog → Trash → Undo; purge needs typed confi
   await a.page.locator('.toast', { hasText: 'permanently deleted' }).waitFor();
   assert.equal(sql(E.cfg, `SELECT id FROM conversations WHERE id=${cid}`).length, 0);
   assert.deepEqual(sql(E.cfg, `SELECT action FROM audit_log WHERE target='conversation:${cid}' ORDER BY id`).map(r => r.action), ['delete', 'restore', 'delete', 'purge']);
-  await a.ctx.close(); await v.ctx.close();
+  await a.ctx.close();
 });
 
 const VIEWPORTS = [

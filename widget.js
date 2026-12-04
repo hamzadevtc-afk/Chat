@@ -645,7 +645,7 @@
   function schedule() {
     clearTimeout(timer);
     if (!token || PREVIEW) return;
-    var d = fails ? Math.min(60000, 3000 * Math.pow(2, fails)) : document.hidden ? 30000 : isOpen ? 3000 : 20000;
+    var d = fails ? Math.min(60000, 3000 * Math.pow(2, fails)) : document.hidden ? 15000 : isOpen ? 2000 : 8000;
     timer = setTimeout(poll, d);
   }
   function poll() {
