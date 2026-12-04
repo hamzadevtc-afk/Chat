@@ -508,8 +508,11 @@
     f.addEventListener('submit', function (e) {
       if (f.dataset.confirmed) return;
       e.preventDefault();
-      confirmDialog({ title: f.dataset.confirm, ok: f.dataset.confirmOk || 'Continue', danger: f.hasAttribute('data-danger') }).then(function (ok) {
-        if (ok) { f.dataset.confirmed = '1'; f.submit(); }
+      var typeText = f.dataset.typeConfirm || '';
+      confirmDialog({ title: f.dataset.confirm, body: f.dataset.confirmBody || '', typeText: typeText, ok: f.dataset.confirmOk || 'Continue', danger: f.hasAttribute('data-danger') }).then(function (ok) {
+        if (!ok) return;
+        if (typeText && f.elements.confirm_name) f.elements.confirm_name.value = typeText; // typed correctly in the dialog
+        f.dataset.confirmed = '1'; f.submit();
       });
     });
   });

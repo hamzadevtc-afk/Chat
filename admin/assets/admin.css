@@ -196,7 +196,11 @@ input[role=switch]:checked::after { transform: translateX(16px); }
 .stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin: 16px 0; padding: 12px 0; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); }
 .stats strong { display: block; font-size: 18px; }
 .stats span { font-size: 12px; color: var(--muted); }
-.pc-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.pc-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.pc-actions .inline-form, .page-head .inline-form { margin: 0; }
+.pc-actions .inline-form { margin-left: auto; }
+.btn.danger-text { color: var(--danger); }
+.btn.danger-text:hover { background: color-mix(in srgb, var(--danger) 10%, transparent); }
 .two-col { display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(300px, 1fr); gap: 18px; align-items: start; }
 .two-col .card + .card { margin-top: 0; }
 .table-wrap { overflow-x: auto; }

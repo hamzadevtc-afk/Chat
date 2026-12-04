@@ -319,6 +319,18 @@ function widget_field_value(array $f, $raw)
 }
 
 /** Full, validated widget settings for a project row (columns + theme_json + defaults). */
+/** "Delete project" button: asks in a dialog to type the project name, then posts to project.php. */
+function project_delete_form(array $project, string $label = 'Delete', string $cls = 'btn ghost sm danger-text'): string
+{
+    $name = (string)$project['name'];
+    return '<form method="post" action="project.php?id=' . (int)$project['id'] . '" class="inline-form"'
+        . ' data-confirm="Delete project &quot;' . e($name) . '&quot;?" data-confirm-ok="Delete project" data-danger'
+        . ' data-confirm-body="This permanently deletes the project, its widget and all its chats. It cannot be undone. The chat disappears from the website."'
+        . ' data-type-confirm="' . e($name) . '">'
+        . csrf_field() . '<input type="hidden" name="do" value="delete"><input type="hidden" name="confirm_name" value="">'
+        . '<button class="' . e($cls) . '">' . icon('trash') . '<span>' . e($label) . '</span></button></form>';
+}
+
 function project_widget_settings(array $project): array
 {
     $theme = json_decode((string)($project['theme_json'] ?? ''), true);

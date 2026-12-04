@@ -47,7 +47,8 @@ layout_start('Projects', 'home', $u);
       </div>
       <div class="pc-actions">
         <a class="btn primary sm" href="inbox.php?project=<?= (int)$p['id'] ?>">Open inbox</a>
-        <?php if (is_admin($u)): ?><a class="btn ghost sm" href="project.php?id=<?= (int)$p['id'] ?>">Customise &amp; embed</a><?php endif; ?>
+        <?php if (is_admin($u)): ?><a class="btn ghost sm" href="project.php?id=<?= (int)$p['id'] ?>">Customise &amp; embed</a>
+        <?= project_delete_form($p) ?><?php endif; ?>
       </div>
     </div>
   </div>

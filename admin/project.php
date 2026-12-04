@@ -154,6 +154,7 @@ function render_field(string $k, array $f, $val): void
   <?php if (!$isNew): ?>
     <span class="pill <?= (int)$project['is_active'] ? 'success' : 'muted' ?>"><?= (int)$project['is_active'] ? 'Active' : 'Disabled' ?></span>
     <a class="btn ghost sm" href="inbox.php?project=<?= $id ?>">Open inbox</a>
+    <?= project_delete_form($project, 'Delete project') ?>
   <?php endif; ?>
 </div>
 <?php foreach ($errors as $er): ?><div class="alert error"><?= e($er) ?></div><?php endforeach; ?>
@@ -251,7 +252,7 @@ function render_field(string $k, array $f, $val): void
     </div>
 
     <div class="card danger-zone" id="danger">
-      <h2>Manage</h2>
+      <h2>Manage &amp; delete</h2>
       <form method="post" class="inline-form">
         <?= csrf_field() ?><input type="hidden" name="do" value="toggle">
         <button class="btn ghost sm"><?= (int)$project['is_active'] ? 'Disable widget' : 'Enable widget' ?></button>
@@ -261,12 +262,10 @@ function render_field(string $k, array $f, $val): void
         <?= csrf_field() ?><input type="hidden" name="do" value="regenerate">
         <button class="btn ghost sm">Regenerate key</button>
       </form>
-      <form method="post" class="stack delete-form">
-        <?= csrf_field() ?><input type="hidden" name="do" value="delete">
-        <label class="small">Delete project and all its chats — type <strong><?= e($project['name']) ?></strong> to confirm
-          <input name="confirm_name" autocomplete="off"></label>
-        <button class="btn danger sm">Delete project</button>
-      </form>
+      <div class="stack delete-form">
+        <small class="muted">Deleting removes the project, its widget and all its chats for good.</small>
+        <?= project_delete_form($project, 'Delete project', 'btn danger sm') ?>
+      </div>
     </div>
     <?php endif; ?>
   </aside>
