@@ -17,11 +17,14 @@ date_default_timezone_set('UTC');
 mb_internal_encoding('UTF-8');
 
 $cfgFile = APP_ROOT . '/config.php';
-if (!is_file($cfgFile)) {
-    http_response_code(500);
-    exit('Missing config.php. Copy config.sample.php to config.php and fill in your database details.');
+if (is_file($cfgFile)) {
+    $GLOBALS['CONFIG'] = require $cfgFile;
+} elseif (defined('LC_INSTALLER')) {
+    $GLOBALS['CONFIG'] = []; // install.php asks for the database details and writes config.php
+} else {
+    http_response_code(503);
+    exit('Not set up yet. Open install.php in your browser to finish setup.');
 }
-$GLOBALS['CONFIG'] = require $cfgFile;
 if (!empty($GLOBALS['CONFIG']['debug'])) {
     ini_set('display_errors', '1');
     error_reporting(E_ALL);

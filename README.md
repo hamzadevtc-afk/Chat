@@ -24,8 +24,8 @@ everything about each project's widget customisable from the dashboard.
 3. **Database:** hPanel → Databases → MySQL → new database + user. Note name, user, password.
 4. **PHP:** hPanel → Advanced → PHP Configuration → PHP 8.1+ with `pdo_mysql`.
 5. **Upload** every file in this folder to `domains/chat.yourdomain.com/public_html` (File Manager or Git deployment).
-6. **Configure:** copy `config.sample.php` to `config.php`, fill in the DB details and `base_url`.
-7. **Install:** open `https://chat.yourdomain.com/install.php`, create the first admin, then **delete `install.php`**.
+6. **Install:** open `https://chat.yourdomain.com/install.php`. Enter the database details from step 3 and choose your admin email and password. The installer tests the connection and writes `config.php` for you (or shows its contents to paste if the host won't allow it). Then **delete `install.php`**.
+7. **Log in** at `https://chat.yourdomain.com/admin` with that email and password.
 8. **Add projects:** log in at `/admin`, click *Add project*, customise it, copy the embed code.
 9. **Embed:** paste the snippet before `</body>` on each site (Elementor Pro → Custom Code → *body end*, or WPCode → Footer).
 10. **Cloudflare (if used):** bypass cache for `/api/*` and `/admin/*` on the chat subdomain; `widget.min.js` can be cached. Set `client_ip_header` to `HTTP_CF_CONNECTING_IP` in `config.php`.
