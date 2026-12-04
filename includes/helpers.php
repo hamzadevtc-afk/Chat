@@ -268,6 +268,9 @@ function widget_fields(): array
         'greeting_delay'     => ['group' => 'Greeting', 'label' => 'Delay before showing (seconds)', 'type' => 'int', 'min' => 0, 'max' => 120, 'default' => 4],
         'greeting_frequency' => ['group' => 'Greeting', 'label' => 'How often', 'default' => 'day'] + $sel(['session' => 'Once per browser session', 'day' => 'At most once a day', 'week' => 'At most once a week']),
         'greeting_mobile'    => ['group' => 'Greeting', 'label' => 'Show on phones', 'default' => 'on'] + $sel(['on' => 'Yes', 'off' => 'No (desktop and tablet only)']),
+        'greeting_name'      => ['group' => 'Greeting', 'label' => 'Popup sender name', 'type' => 'text', 'max' => 60, 'default' => '', 'help' => 'Shown above the popup message with your logo. Empty = the chat title.'],
+        'auto_open'          => ['group' => 'Greeting', 'label' => 'Open the chat automatically', 'default' => 'off', 'help' => 'Opens the chat window by itself after the delay below. Follows "How often", never for visitors who already have a chat or who closed the greeting.'] + $sel(['off' => 'No (only the greeting popup)', 'desktop' => 'Yes, on desktop and tablet', 'all' => 'Yes, everywhere (full screen on phones)']),
+        'auto_open_delay'    => ['group' => 'Greeting', 'label' => 'Auto-open after (seconds)', 'type' => 'int', 'min' => 0, 'max' => 300, 'default' => 12],
 
         // ---- Behaviour
         'ask_details'      => ['group' => 'Behaviour', 'label' => 'Ask visitor details', 'default' => 'optional', 'col' => true] + $sel(['off' => 'Off', 'optional' => 'Optional (after first message)', 'required' => 'Required (before first message)']),

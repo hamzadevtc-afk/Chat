@@ -95,6 +95,34 @@ test('greeting bubble: delayed, dismissible, not repeated, opens the chat', asyn
   await v2.ctx.close();
 });
 
+test('auto-open: opens the chat by itself once, never after the visitor closes it; popup shows the sender name', async () => {
+  const theme = r => sql(E.cfg, `UPDATE projects SET theme_json='${JSON.stringify(r)}' WHERE name='Alpha'`);
+  theme({ greeting_delay: 1, sound: 'on', greeting_name: 'Sara from Support', greeting_text: 'How may I help you?', auto_open: 'all', auto_open_delay: 2 });
+  try {
+    const v = await visitorPage();
+    await v.w('.gr').waitFor({ state: 'visible', timeout: 4000 });
+    assert.match(await v.w('.gr').innerText(), /Sara from Support[\s\S]*How may I help you\?/);
+    assert.equal(await v.w('.gb').isVisible(), true, 'launcher shows the "1" badge with the popup');
+    await v.w('.panel.show').waitFor({ timeout: 5000 });                 // opened by itself
+    assert.equal(await v.page.evaluate(() => document.activeElement?.tagName), 'BODY', 'auto-open does not steal focus');
+    await v.w('.panel .x, .panel [aria-label="Close chat"]').first().click();
+    await v.page.reload();
+    await v.page.waitForSelector('lc-chat-widget', { state: 'attached' });
+    await sleep(4000);
+    assert.equal(await v.w('.panel.show').count(), 0, 'does not auto-open again in the same session');
+    await v.ctx.close();
+
+    theme({ greeting_delay: 1, sound: 'on', auto_open: 'off', auto_open_delay: 1 });
+    const v2 = await visitorPage();
+    await v2.w('.gr').waitFor({ state: 'visible', timeout: 4000 });
+    await sleep(2500);
+    assert.equal(await v2.w('.panel.show').count(), 0, 'auto_open off: only the popup');
+    await v2.ctx.close();
+  } finally {
+    theme({ greeting_delay: 1, sound: 'on' });
+  }
+});
+
 test('multi-agent real-time: alerts once per agent (not per tab), presence, typing, Seen, reply', async () => {
   const sam = await agentContext('sam@example.test');
   const samTab2 = await sam.ctx.newPage(); watch(samTab2, 'sam-tab2');
