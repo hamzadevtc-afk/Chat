@@ -11,11 +11,11 @@ everything about each project's widget customisable from the dashboard.
 
 | Area | Features |
 |---|---|
-| Widget (`widget.js`) | Vanilla JS in a Shadow DOM (theme/Elementor CSS can't leak in or out), ~16 KB minified, no dependencies. Online/away states, welcome and away messages, pre-chat form (off / optional / required), optimistic sending with "tap to retry", unread badge, full-screen on phones, 16 px input (no iOS zoom), Esc to close, Enter to send. Conversation and history survive reloads. |
-| Dashboard (`/admin`) | Projects home, inbox (filter by project, open/closed/all, search), visitor panel, reply / close / reopen / copy email / delete, team (admin/agent roles + per-project access), my account, dashboard branding settings. Unread badges, tab-title count, sound and browser notifications. Online/away switch. |
+| Widget (`widget.js`) | Vanilla JS in a Shadow DOM (theme/Elementor CSS can't leak in or out), ~23 KB minified (~9 KB gzip), no dependencies. Floating launcher with an entrance animation, **welcome bubble** ("Hi there! 👋 …", delay, once per session/day/week, closable, optional on phones), online/away states, pre-chat form (off / optional / required), **Sent / Seen** status, agent "typing…", **load earlier messages**, offline strip and **automatic retry without duplicates** (each message has a client id), full-screen on phones, 44 px touch targets, reduced-motion support. History comes from the server, so it survives reloads and devices. |
+| Dashboard (`/admin`) | Projects home; inbox with Open / Mine / Unassigned / Closed / All / **Trash** (admins), search, keyed live list (no refresh). Conversation view with **activity timeline** (opened, left, replied, assigned, closed, deleted… with names and times, never shown to visitors), **"X is viewing / typing"**, assignment with conflict protection ("Kim replied while you were typing", "Sam is handling this"), drafts, lazy history, connection indicator. **Notifications:** one alert per agent across all tabs, in-app toast, synthesised sound (3 tones, volume, test, "enable sound" bar when the browser blocks autoplay), desktop notifications, vibration on phones only; preferences saved per user on the server. **Safe delete:** confirmation dialog → Trash with **Undo**, restore, admin-only permanent delete that needs "DELETE" typed, retention (7/30/90/365 days or forever), audit log in Settings. Team, my account, branding. Responsive from 320 px to 1920 px. |
 | Per-project customisation | **Texts:** header title and subtitle, online/away labels, welcome, away, notice bar, input placeholder, form title, launcher label. **Colours:** brand, optional gradient, text on brand, panel background/text, agent bubble background/text, online/away dots, badge, plus 6 one-click presets (incl. dark). **Layout:** left/right, offsets, panel size, corner radius, launcher size, launcher icon (4 built-in or your own image), z-index. **Branding:** header logo/avatar, font (system, inherit the site's font, or any font name), agent name shown to visitors (own name / one shared name / none). **Behaviour:** visitor details, reply sound. **Advanced:** custom CSS scoped to the widget. |
 | New projects | *Copy design from another project* fills every option in one click. A live preview updates as you type (online and away states). |
-| Security | PDO prepared statements, `textContent` rendering, CSRF on every form and POST, server-side role/project checks, `password_hash`, session hardening (HttpOnly/Secure/SameSite=Lax, 8 h idle), login lockout (5 fails / 15 min), allowed-domain check, rate limits (20 msgs/min per chat, 5 new chats/hour per IP per project). |
+| Security | PDO prepared statements, `textContent` rendering, CSRF on every form and POST, server-side role/project checks, `password_hash`, session hardening (HttpOnly/Secure/SameSite=Lax, 8 h idle), login lockout (5 fails per account / 15 min, 20 per IP), clickjacking headers, POST-only logout, allowed-domain check, rate limits (20 msgs/min per chat, 5 new chats/hour per IP per project). |
 
 ## Install on Hostinger
 
@@ -33,10 +33,24 @@ everything about each project's widget customisable from the dashboard.
 The embed code looks like:
 
 ```html
-<script src="https://chat.yourdomain.com/widget.min.js?v=1.0.0"
+<script src="https://chat.yourdomain.com/widget.min.js?v=2.0.0"
         data-key="pk_3f9a1c7e5b2d8a6f4c0e9b1d"
         async></script>
 ```
+
+## Upgrading an existing install
+
+Upload the new files (keep your `config.php`). The database upgrades itself on the first request: new columns, tables and indexes are added, existing data is kept, and running it twice is harmless. See `docs/AUDIT_REPORT.md` for what changed in v2.
+
+## Tests
+
+Automated API and browser tests live in `tests/` (see `tests/README.md`):
+
+```bash
+node --test --test-concurrency=1 tests/api.test.mjs tests/e2e.test.mjs
+```
+
+You don't need to upload `tests/` or `docs/` to the server.
 
 ## Adding a new customisation option later
 
@@ -61,18 +75,20 @@ Dashboard colours, name and logo are under **Settings** (admins).
 `widget.min.js` is what websites load. After editing `widget.js`:
 
 ```bash
-npx terser widget.js -c -m --comments '/^!/' -o widget.min.js
+npx terser widget.js -c -m --comments '/^!/' --format ascii_only=true -o widget.min.js
 ```
 
-Then bump `APP_VERSION` in `includes/bootstrap.php` so browsers fetch the new file.
+`ascii_only` matters: without it, symbols like · and … show up garbled on websites that don't serve the script as UTF-8. Then bump `APP_VERSION` in `includes/bootstrap.php` so browsers fetch the new file.
 
 ## Folder layout
 
 ```
 widget.js / widget.min.js   the embeddable chat box (source / minified)
-api/widget.php              public Widget API: config, send, poll, identify
+api/widget.php              public Widget API: config, send, poll, history, identify
 admin/                      dashboard pages + api.php (AJAX) + assets/
-includes/                   bootstrap, db, auth, helpers, layout, schema (blocked from the web)
+includes/                   bootstrap, db, auth, helpers, chat (presence/events/audit), migrate, layout, icons, schema (blocked from the web)
+docs/                       API reference (API.md), audit rounds and final report
+tests/                      automated tests (blocked from the web; not needed on the server)
 logs/                       PHP error log (blocked from the web)
 config.php                  your settings (blocked from the web, not in git)
 install.php                 one-time installer: delete after use
@@ -83,6 +99,7 @@ install.php                 one-time installer: delete after use
 
 - `projects.public_key` is `CHAR(27)`: `pk_` + 24 hex characters is 27, not 26 as written in the spec.
 - Extra columns/tables: `projects.theme_json` (all extra customisation), `projects.updated_at`, and a `settings` table (dashboard branding).
-- The notification sound is generated in the browser; drop an `admin/assets/notify.mp3` in to use your own.
+- Notification sounds are synthesised in the browser (no audio file to download or 404).
+- Real-time updates use short polling (3–5 s), which is what shared hosting supports. Web Push and mobile push are not implemented yet; the API is ready for them (see `docs/API.md`).
 - Privacy: visitors may type patient details. The default welcome text asks them not to; confirm Hostinger's HIPAA/BAA position before using this for patient conversations.
 - Open questions from the spec are settings rather than code: the chat subdomain is `base_url`, and "own name vs one brand name" is the per-project *Agent name shown to visitors* option.
