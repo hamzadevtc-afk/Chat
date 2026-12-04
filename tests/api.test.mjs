@@ -24,7 +24,7 @@ after(() => {
 
 /* ---------------- install + schema ---------------- */
 test('installer ran migrations to the latest schema', () => {
-  assert.equal(one(E.cfg, "SELECT value FROM settings WHERE name='schema_version'").value, '2');
+  assert.equal(one(E.cfg, "SELECT value FROM settings WHERE name='schema_version'").value, '3');
   for (const t of ['conversation_events', 'conversation_viewers', 'audit_log']) {
     assert.equal(sql(E.cfg, `SHOW TABLES LIKE '${t}'`).length, 1, t);
   }
@@ -177,6 +177,58 @@ test('presence + activity log: joined, typing, left — no duplicate events', as
   const ev = (await kim.api('messages', { conversation_id: cid })).json.events;
   assert.equal(ev.filter(e => e.type === 'left' && e.actor === 'Sam Agent').length, 1);
   assert.equal((await v.poll()).json.typing, false);
+});
+
+/* ---------------- round 2 findings ---------------- */
+test('Trash is admin-only through the API too', async () => {
+  const v = new Visitor(base, E.keys.Alpha, ORIGIN, '10.9.0.1');
+  await v.send('trash me');
+  const cid = +one(E.cfg, `SELECT id FROM conversations WHERE visitor_token='${v.token}'`).id;
+  assert.equal((await admin.api('delete_conversation', { conversation_id: cid }, 'POST')).status, 200);
+  assert.equal((await sam.api('conversations', { status: 'trash' })).status, 403);
+  assert.equal((await sam.api('messages', { conversation_id: cid })).status, 409);
+  assert.equal((await admin.api('messages', { conversation_id: cid })).status, 200);
+});
+
+test('replying over a colleague\'s assignment needs force; retries after delete return the stored reply', async () => {
+  const v = new Visitor(base, E.keys.Alpha, ORIGIN, '10.9.0.2');
+  await v.send('who helps me?');
+  const cid = +one(E.cfg, `SELECT id FROM conversations WHERE visitor_token='${v.token}'`).id;
+  assert.equal((await sam.api('reply', { conversation_id: cid, body: 'Sam here', client_id: 'r2-sam-0001' }, 'POST')).status, 200);
+  const r = await kim.api('reply', { conversation_id: cid, body: 'Kim too', client_id: 'r2-kim-0001' }, 'POST');
+  assert.equal(r.status, 409);
+  assert.equal(r.json.assigned_to, 'Sam Agent');
+  assert.equal((await kim.api('reply', { conversation_id: cid, body: 'Kim too', client_id: 'r2-kim-0001', force: 1 }, 'POST')).status, 200);
+  await admin.api('delete_conversation', { conversation_id: cid }, 'POST');
+  const again = await sam.api('reply', { conversation_id: cid, body: 'Sam here', client_id: 'r2-sam-0001' }, 'POST');
+  assert.equal(again.status, 200);
+  assert.equal(again.json.duplicate, true);
+  assert.equal(+one(E.cfg, `SELECT COUNT(*) n FROM messages WHERE conversation_id=${cid} AND sender='agent'`).n, 2);
+});
+
+test('removing an agent from a project releases their conversations', async () => {
+  const v = new Visitor(base, E.keys.Alpha, ORIGIN, '10.9.0.3');
+  await v.send('assign me');
+  const cid = +one(E.cfg, `SELECT id FROM conversations WHERE visitor_token='${v.token}'`).id;
+  const kimId = +one(E.cfg, "SELECT id FROM users WHERE name='Kim Agent'").id;
+  const alpha = +one(E.cfg, "SELECT id FROM projects WHERE name='Alpha'").id;
+  await kim.api('assign', { conversation_id: cid, user_id: kimId }, 'POST');
+  sql(E.cfg, `DELETE FROM project_users WHERE user_id=${kimId} AND project_id=${alpha}`);
+  // any users/projects save runs the release; call it the way the admin UI does
+  execFileSync('php', ['-r', `require '${join(ROOT, 'includes', 'bootstrap.php')}'; echo release_orphaned_assignments(null);`], { env: { ...process.env, LC_CONFIG: E.cfg } });
+  assert.equal(one(E.cfg, `SELECT assigned_user_id a FROM conversations WHERE id=${cid}`).a, null);
+  const ev = (await admin.api('messages', { conversation_id: cid })).json.events;
+  assert.ok(ev.some(e => e.type === 'unassigned' && /Kim Agent/.test(e.detail)));
+  sql(E.cfg, `INSERT INTO project_users (project_id, user_id) VALUES (${alpha}, ${kimId})`);
+});
+
+test('concurrent retries of a first message (no token) create one conversation', async () => {
+  const mk = () => new Visitor(base, E.keys.Alpha, ORIGIN, '10.9.0.4');
+  const a = mk(), b = mk(), c = mk();
+  const res = await Promise.all([a, b, c].map(x => x.send('only once', { client_id: 'r2-first-0001' })));
+  const tokens = new Set(res.map(r => r.json.token));
+  assert.equal(tokens.size, 1);
+  assert.equal(+one(E.cfg, "SELECT COUNT(*) n FROM messages WHERE client_id='r2-first-0001'").n, 1);
 });
 
 test('stale viewers are pruned and logged as left', async () => {
@@ -361,6 +413,8 @@ test('an existing v1 database upgrades itself on the first request, idempotently
   sql(cfg, `INSERT INTO projects (name, public_key, header_title, welcome_message, away_message, created_at) VALUES ('Old', 'pk_dddddddddddddddddddddddd', 'h', 'w', 'a', UTC_TIMESTAMP())`);
   sql(cfg, `INSERT INTO conversations (project_id, visitor_token, status, last_message_at, created_at) VALUES (1, REPEAT('a',64), 'open', UTC_TIMESTAMP(), UTC_TIMESTAMP())`);
   sql(cfg, `INSERT INTO messages (conversation_id, sender, body, created_at) VALUES (1, 'visitor', 'legacy hello', UTC_TIMESTAMP())`);
+  // v1 put agent activity in the visible thread, with the agent's real name
+  sql(cfg, `INSERT INTO messages (conversation_id, sender, body, created_at) VALUES (1, 'system', 'Chat closed by Old Agent', UTC_TIMESTAMP())`);
   const srv = await startServer(cfg, 8096);
   try {
     const v = new Visitor(srv.url, 'pk_dddddddddddddddddddddddd', 'https://anything.test');
@@ -368,7 +422,10 @@ test('an existing v1 database upgrades itself on the first request, idempotently
     const p = await v.poll();
     assert.equal(p.status, 200);
     assert.equal(p.json.messages[0].body, 'legacy hello');
-    assert.equal(one(cfg, "SELECT value FROM settings WHERE name='schema_version'").value, '2');
+    assert.equal(p.json.messages.length, 1, 'system line is no longer shown to the visitor');
+    const ev = one(cfg, "SELECT type, actor_name FROM conversation_events WHERE conversation_id=1");
+    assert.deepEqual([ev.type, ev.actor_name], ['closed', 'Old Agent']);
+    assert.equal(one(cfg, "SELECT value FROM settings WHERE name='schema_version'").value, '3');
     assert.equal(+one(cfg, 'SELECT last_visitor_message_id x FROM conversations WHERE id=1').x, 1);
     // run the migration again from scratch: no errors, no duplicate indexes
     sql(cfg, "DELETE FROM settings WHERE name='schema_version'");

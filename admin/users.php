@@ -27,6 +27,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             flash('Keep at least one admin.', 'error');
         } else {
             q('DELETE FROM users WHERE id = ?', [$id]);
+            release_orphaned_assignments($u);
+            audit($u, 'delete_user', 'user:' . $id, $target['email']);
             flash('Removed ' . $target['name'] . '.');
         }
         redirect('users.php');
@@ -50,6 +52,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         if (!$errors) {
             $pdo = db();
             $pdo->beginTransaction();
+            try {
             if ($target) {
                 q('UPDATE users SET name = ?, email = ?, role = ? WHERE id = ?', [$name, $email, $role, $id]);
                 if ($pass !== '') {
@@ -69,6 +72,15 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 }
             }
             $pdo->commit();
+            } catch (PDOException $ex) {
+                $pdo->rollBack();
+                if (($ex->errorInfo[1] ?? 0) !== 1062) {
+                    throw $ex;
+                }
+                flash('That email is already used.', 'error'); // added by someone else a moment ago
+                redirect('users.php');
+            }
+            release_orphaned_assignments($u);
             flash($target ? 'Saved ' . $name . '.' : 'Added ' . $name . '. Share their email and password with them.');
             redirect('users.php');
         }
@@ -92,6 +104,7 @@ layout_start('Team', 'users', $u);
 
 <div class="two-col">
   <div class="card">
+    <div class="table-wrap">
     <table class="table">
       <thead><tr><th>Name</th><th>Role</th><th>Projects</th><th>Status</th><th></th></tr></thead>
       <tbody>
@@ -116,6 +129,7 @@ layout_start('Team', 'users', $u);
       <?php endforeach; ?>
       </tbody>
     </table>
+    </div>
   </div>
 
   <div class="card">

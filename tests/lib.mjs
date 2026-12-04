@@ -35,7 +35,7 @@ export function sql(cfg, query) {
 export const one = (cfg, q) => sql(cfg, q)[0];
 
 export async function startServer(cfg, port) {
-  const proc = spawn('php', ['-S', `127.0.0.1:${port}`, '-t', ROOT], { env: { ...process.env, LC_CONFIG: cfg }, stdio: ['ignore', 'pipe', 'pipe'] });
+  const proc = spawn('php', ['-S', `127.0.0.1:${port}`, '-t', ROOT], { env: { ...process.env, LC_CONFIG: cfg, PHP_CLI_SERVER_WORKERS: '8' }, stdio: ['ignore', 'pipe', 'pipe'] });
   const errors = [];
   proc.stderr.on('data', d => {
     for (const line of d.toString().split('\n')) if (/PHP (Fatal|Warning|Parse|Notice|Deprecated)/.test(line)) errors.push(line);

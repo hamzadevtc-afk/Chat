@@ -181,6 +181,56 @@ test('visitor offline: message is kept, retried automatically, stored once', asy
   await v.ctx.close();
 });
 
+test('widget: a second message sent before the first returns stays in the same conversation, in order', async () => {
+  const v = await visitorPage();
+  let first = true;
+  await v.ctx.route('**/api/widget.php?action=send', async route => {
+    if (first) { first = false; await sleep(1500); } // slow server for the very first message
+    await route.continue();
+  });
+  await v.w('.launcher').click();
+  await v.w('textarea').fill('quick one');
+  await v.w('textarea').press('Enter');
+  await v.w('textarea').fill('quick two');
+  await v.w('textarea').press('Enter');
+  await v.w('.msg.v .tm', { hasText: 'Sent' }).nth(1).waitFor({ timeout: 15000 });
+  assert.equal(convOf('quick one'), convOf('quick two'));
+  const ids = sql(E.cfg, `SELECT body FROM messages WHERE body LIKE 'quick %' ORDER BY id`).map(r => r.body);
+  assert.deepEqual(ids, ['quick one', 'quick two']);
+  await v.ctx.close();
+});
+
+test('dashboard: a visitor message stored just before the agent replies is not skipped', async () => {
+  const v = await visitorPage();
+  await v.w('.launcher').click();
+  await v.w('textarea').fill('race start');
+  await v.w('textarea').press('Enter');
+  await v.w('.msg.v .tm', { hasText: 'Sent' }).waitFor();
+  const cid = convOf('race start');
+  const a = await agentContext('sam@example.test');
+  await a.page.goto(E.server.url + '/admin/inbox.php?c=' + cid);
+  await a.page.locator('.tm.visitor', { hasText: 'race start' }).waitFor();
+  // Freeze the dashboard's background refresh so it cannot see the next visitor message by itself.
+  const errMark = consoleErrors.length;
+  await a.ctx.route('**/admin/api.php?action=heartbeat', r => r.abort());
+  await a.ctx.route('**/admin/api.php?action=messages&*after_id*', r => r.abort());
+  await sleep(800);
+  await v.w('textarea').fill('race middle');
+  await v.w('textarea').press('Enter');
+  await v.w('.msg.v .tm', { hasText: 'Sent' }).nth(1).waitFor();
+  await a.ctx.unrouteAll({ behavior: 'ignoreErrors' });
+  // drop only the console lines caused by the requests this test blocked on purpose
+  for (let i = consoleErrors.length - 1; i >= errMark; i--) if (/ERR_FAILED/.test(consoleErrors[i])) consoleErrors.splice(i, 1);
+  await a.page.locator('.reply textarea').fill('agent answer');
+  await a.page.locator('.reply textarea').press('Enter');
+  await a.page.locator('.tm.agent', { hasText: 'agent answer' }).waitFor();
+  await a.page.locator('.tm.visitor', { hasText: 'race middle' }).waitFor({ timeout: 8000 });
+  // and in the right order
+  const order = await a.page.locator('.tm').allInnerTexts();
+  assert.ok(order.findIndex(t => t.includes('race middle')) < order.findIndex(t => t.includes('agent answer')));
+  await a.ctx.close(); await v.ctx.close();
+});
+
 test('delete → confirmation dialog → Trash → Undo; purge needs typed confirmation', async () => {
   const v = await visitorPage();
   await v.w('.launcher').click();
@@ -273,6 +323,11 @@ test('responsive matrix: widget + dashboard fit every screen with no horizontal 
     } else {
       await a.page.locator('[data-user-toggle]').click();
       await a.page.locator('.user-pop button', { hasText: 'Log out' }).waitFor({ state: 'visible' });
+    }
+    // Every other admin page fits too
+    for (const path of ['index.php', `project.php?id=${E.pj.Alpha}`, 'project.php', 'users.php', 'settings.php', 'account.php']) {
+      await a.page.goto(E.server.url + '/admin/' + path);
+      assert.ok(await noScroll(), `${name}: ${path} has no horizontal scroll`);
     }
     await a.ctx.close();
   }

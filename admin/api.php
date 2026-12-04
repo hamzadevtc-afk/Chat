@@ -192,6 +192,7 @@ try {
                 'unread_msgs'      => $totalMsgs,
                 'latest_visitor_id'=> $latest,
                 'alerts'           => $alerts,
+                'viewing'          => $viewing,
                 'viewers'          => $viewing ? (viewers_for([$viewing], (int)$u['id'])[$viewing] ?? []) : [],
                 'is_away'          => (bool)$u['is_away'],
                 'prefs'            => user_prefs($u),
@@ -211,6 +212,9 @@ try {
             $where = ['c.project_id IN (' . in_placeholders($scope) . ')'];
             $params = $scope;
             $filter = (string)($in['status'] ?? 'open');
+            if ($filter === 'trash' && !is_admin($u)) {
+                json_err('forbidden', 403); // Trash is admin-only, also through the API
+            }
             if ($filter === 'trash') {
                 $where[] = 'c.deleted_at IS NOT NULL';
             } else {
@@ -278,7 +282,7 @@ try {
          *   before_id             one older page (lazy history)
          * ---------------------------------------------------------------- */
         case 'messages':
-            $c = conversation_for($u, (int)($in['conversation_id'] ?? 0), true);
+            $c = conversation_for($u, (int)($in['conversation_id'] ?? 0), is_admin($u));
             $cid = (int)$c['id'];
             $after = max(0, (int)($in['after_id'] ?? 0));
             $afterEvent = max(0, (int)($in['after_event'] ?? 0));
@@ -345,6 +349,16 @@ try {
             $lastSeen = (int)($in['last_seen_id'] ?? 0);
             $force = ($in['force'] ?? '0') === '1';
 
+            // A retry of a reply that was already stored answers with the stored copy, even if the
+            // conversation was closed or deleted in the meantime (the reply did get saved).
+            if ($clientId !== '') {
+                conversation_for($u, $cid, true);
+                $dup = q("SELECT m.*, us.name AS agent_name FROM messages m LEFT JOIN users us ON us.id = m.user_id
+                          WHERE m.conversation_id = ? AND m.client_id = ? AND m.sender = 'agent'", [$cid, $clientId])->fetch();
+                if ($dup) {
+                    json_ok(['message' => agent_message_out($dup), 'duplicate' => true]);
+                }
+            }
             $result = tx(function () use ($u, $cid, $body, $clientId, $lastSeen, $force) {
                 $c = conversation_for($u, $cid, false, true); // row lock serialises concurrent replies
                 if ($clientId !== '') {
@@ -354,12 +368,18 @@ try {
                         return ['message' => agent_message_out($dup), 'duplicate' => true];
                     }
                 }
-                if (!$force && $lastSeen > 0) {
-                    $others = q("SELECT DISTINCT us.name FROM messages m JOIN users us ON us.id = m.user_id
-                                 WHERE m.conversation_id = ? AND m.id > ? AND m.sender = 'agent' AND m.user_id <> ?", [$cid, $lastSeen, $u['id']])
-                        ->fetchAll(PDO::FETCH_COLUMN);
-                    if ($others) {
-                        return ['conflict' => $others];
+                if (!$force) {
+                    if ($lastSeen > 0) {
+                        $others = q("SELECT DISTINCT us.name FROM messages m JOIN users us ON us.id = m.user_id
+                                     WHERE m.conversation_id = ? AND m.id > ? AND m.sender = 'agent' AND m.user_id <> ?", [$cid, $lastSeen, $u['id']])
+                            ->fetchAll(PDO::FETCH_COLUMN);
+                        if ($others) {
+                            return ['conflict' => $others];
+                        }
+                    }
+                    // Owned by a colleague: warn instead of answering over them.
+                    if ($c['assigned_user_id'] !== null && (int)$c['assigned_user_id'] !== (int)$u['id']) {
+                        return ['conflict' => [], 'assigned_to' => user_name((int)$c['assigned_user_id'])];
                     }
                 }
                 $firstReply = !q("SELECT 1 FROM messages WHERE conversation_id = ? AND sender = 'agent' AND user_id = ? LIMIT 1", [$cid, $u['id']])->fetchColumn();
@@ -384,7 +404,7 @@ try {
             });
             q('UPDATE users SET last_seen_at = UTC_TIMESTAMP() WHERE id = ?', [$u['id']]);
             if (isset($result['conflict'])) {
-                json_out(['ok' => false, 'error' => 'conflict', 'replied_by' => $result['conflict']], 409);
+                json_out(['ok' => false, 'error' => 'conflict', 'replied_by' => $result['conflict'], 'assigned_to' => $result['assigned_to'] ?? null], 409);
             }
             json_ok($result);
 

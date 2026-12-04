@@ -155,7 +155,7 @@
       b.type = 'button';
       b.onclick = function () { close(); opts.action.fn(); };
     }
-    timer = setTimeout(close, opts.timeout || (opts.action ? 8000 : 3500));
+    if (opts.timeout !== 0) timer = setTimeout(close, opts.timeout || (opts.action ? 8000 : 3500)); // 0 = stays until acted on
     return { close: close };
   }
 
@@ -179,6 +179,11 @@
     if (o.typeText) {
       $('[data-modal-type-label]', modal).textContent = 'Type ' + o.typeText + ' to confirm';
       input.oninput = function () { okB.disabled = input.value.trim() !== o.typeText; };
+      input.onkeydown = function (e) {
+        if (e.key !== 'Enter') return;
+        e.preventDefault();
+        if (!okB.disabled) modal.close('ok');
+      };
     }
     modal.returnValue = '';
     modal.showModal();
@@ -248,8 +253,18 @@
   /*  app channel can consume the same server alerts later.              */
   /* ================================================================== */
   var Notifier = (function () {
-    var KEY = 'lc_alerted_' + ME.id;
-    function mark() { var v = store(KEY); return v === null ? null : (+v || 0); }
+    var KEY = 'lc_alerted_' + ME.id, FOCUS = 'lc_focus_' + ME.id, mem = null;
+    // Storage can be blocked (privacy settings): fall back to memory so alerts keep working in this tab.
+    function mark() { var v = store(KEY); if (v === null) return mem; v = +v || 0; return mem !== null && mem > v ? mem : v; }
+    function setMark(v) { mem = v; store(KEY, v); }
+    // Which conversation the agent is looking at in a focused tab (shared with the other tabs).
+    function noteFocus() { if (!document.hidden && document.hasFocus()) store(FOCUS, JSON.stringify({ c: Inbox.viewing(), t: Date.now() })); }
+    function focusedOn(id) {
+      if (Inbox.viewing() === id && !document.hidden && document.hasFocus()) return true;
+      try { var f = JSON.parse(store(FOCUS) || 'null'); return !!f && f.c === id && Date.now() - f.t < 12000; } catch (e) { return false; }
+    }
+    setInterval(noteFocus, 4000);
+    window.addEventListener('focus', noteFocus);
     function withLock(fn) {
       if (navigator.locks && navigator.locks.request) return navigator.locks.request('lc-alerts-' + ME.id, function () { return fn(); });
       return Promise.resolve().then(fn);
@@ -281,7 +296,7 @@
       list = list.filter(function (a) {
         if (PREFS.only_mine && a.assigned_user_id && a.assigned_user_id !== ME.id) return false;
         // Already looking at it in a visible tab: no alert needed.
-        if (Inbox.viewing() === a.conversation_id && !document.hidden && document.hasFocus()) return false;
+        if (focusedOn(a.conversation_id)) return false;
         return true;
       });
       if (!list.length) return;
@@ -289,15 +304,20 @@
     }
     function handle(j) {
       var cur = mark();
-      if (cur === null) { store(KEY, j.latest_visitor_id); return; } // first run on this device: baseline, no backlog alerts
+      if (cur === null) { setMark(j.latest_visitor_id); return; } // first run on this device: baseline, no backlog alerts
       if (!j.alerts || !j.alerts.length) return;
-      withLock(function () {
-        var m = mark() || 0;
-        var fresh = j.alerts.filter(function (a) { return a.message_id > m; });
-        if (!fresh.length) return;
-        store(KEY, Math.max.apply(null, fresh.map(function (a) { return a.message_id; })));
-        deliver(fresh);
-      });
+      function claim() {
+        return withLock(function () {
+          var m = mark() || 0;
+          var fresh = j.alerts.filter(function (a) { return a.message_id > m; });
+          if (!fresh.length) return;
+          setMark(Math.max.apply(null, fresh.map(function (a) { return a.message_id; })));
+          deliver(fresh);
+        });
+      }
+      // A visible tab (where sound is usually unlocked and the agent is looking) gets the first chance;
+      // a background tab claims only if no visible tab did within one visible-tab poll interval.
+      if (document.hidden) setTimeout(claim, 5600); else claim();
     }
     return { handle: handle, since: function () { var m = mark(); return m === null ? '' : m; } };
   })();
@@ -342,7 +362,7 @@
     }
     if (ask) ask.hidden = !('Notification' in window) || Notification.permission !== 'default' || !PREFS.desktop;
   }
-  var prefTimer = 0;
+  var prefTimer = 0, prefSaving = false;
   function savePrefs(patch) {
     Object.keys(patch).forEach(function (k) { PREFS[k] = patch[k]; });
     renderPrefs();
@@ -351,7 +371,9 @@
       prefTimer = 0;
       var body = {};
       Object.keys(PREFS).forEach(function (k) { body[k] = typeof PREFS[k] === 'boolean' ? (PREFS[k] ? 1 : 0) : PREFS[k]; });
-      api('set_prefs', body, 'POST').then(function (j) { PREFS = j.prefs; renderPrefs(); }, function (e) { toast('Could not save notification settings. ' + errText(e), 'error'); });
+      prefSaving = true;
+      api('set_prefs', body, 'POST').then(function (j) { PREFS = j.prefs; renderPrefs(); }, function (e) { toast('Could not save notification settings. ' + errText(e), 'error'); })
+        .then(function () { prefSaving = false; });
     }, 350);
   }
   $$('[data-pref]').forEach(function (i) {
@@ -366,7 +388,7 @@
   var testB = $('[data-test-sound]');
   if (testB) testB.onclick = function () { Sound.unlock(); Sound.play(PREFS.tone, Math.max(PREFS.volume, 5)); };
   function askPermission() {
-    try { Notification.requestPermission().then(renderPrefs, renderPrefs); } catch (e) { Notification.requestPermission(renderPrefs); }
+    try { var r = Notification.requestPermission(renderPrefs); if (r && r.then) r.then(renderPrefs, renderPrefs); } catch (e) {}
   }
   var askB = $('[data-ask-permission]');
   if (askB) askB.onclick = askPermission;
@@ -393,7 +415,7 @@
   /*  Heartbeat: presence, badges, title, alerts (one loop per tab)      */
   /* ================================================================== */
   var Heartbeat = (function () {
-    var timer = 0, inflight = false, again = false, typingUntil = 0, viewing = 0, last = null, nowTimer = 0;
+    var timer = 0, inflight = false, again = false, typingUntil = 0, viewing = 0, last = null, nowTimer = 0, expired = false;
     function run() {
       clearTimeout(timer);
       if (inflight) { again = true; return; }
@@ -411,11 +433,16 @@
         $$('[data-badge-total]').forEach(function (b) { b.textContent = j.unread_chats; b.hidden = !j.unread_chats; });
         document.title = (j.unread_chats ? '(' + j.unread_chats + ') ' : '') + BASE_TITLE;
         renderAway(j.is_away);
-        if (j.prefs && (!notifPop || notifPop.hidden) && !prefTimer) { PREFS = j.prefs; renderPrefs(); }
+        if (j.prefs && (!notifPop || notifPop.hidden) && !prefTimer && !prefSaving) { PREFS = j.prefs; renderPrefs(); }
         Notifier.handle(j);
         Inbox.onHeartbeat(j, last);
         last = j;
-      }).catch(function () {}).then(function () {
+      }).catch(function (e) {
+        if (e && (e.status === 401 || e.message === 'bad_csrf') && !expired) {
+          expired = true; // alerts can't work any more: say so instead of failing silently
+          toast('Your session has ended. Reload to keep receiving messages.', { type: 'error', timeout: 0, action: { label: 'Reload', fn: function () { location.reload(); } } });
+        }
+      }).then(function () {
         inflight = false;
         if (again) { again = false; return run(); }
         timer = setTimeout(run, document.hidden ? 15000 : 5000);
@@ -920,6 +947,9 @@
           el('b', '', who(it), e);
           e.appendChild(document.createTextNode(it.type === 'assigned' ? (self ? ' took the conversation' : ' assigned it to ') : ' unassigned '));
           if (!(it.type === 'assigned' && self)) el('b', '', it.detail || 'someone', e);
+        } else if (it.type === 'note') { // migrated v1 system line
+          icon('info', e);
+          e.appendChild(document.createTextNode(it.detail || ''));
         } else {
           icon(d ? d[0] : 'info', e);
           el('b', '', who(it), e);
@@ -1102,23 +1132,25 @@
       var convId = S.conv, gen = S.gen;
       api('reply', { conversation_id: convId, body: text, client_id: cid, last_seen_id: S.lastId, force: force ? 1 : 0 }, 'POST').then(function (j) {
         if (gen !== S.gen) return;
-        if (S.pending[cid]) { S.pending[cid].node.remove(); delete S.pending[cid]; }
-        j.message.kind = 'msg';
-        addItems([j.message]);
-        if (j.message.id > S.lastId) S.lastId = j.message.id;
-        scrollBottom();
+        // Keep the bubble until the incremental load brings the stored message (matched by client_id).
+        // Not touching S.lastId here: a visitor message stored just before this reply must still load.
+        if (S.pending[cid]) { S.pending[cid].node.className = 'tm agent'; S.pending[cid].node._meta.textContent = 'Sent'; }
         V.banner.hidden = true;
-        loadMessages(false); // pick up the assignment / reopen events
+        loadMessages(false); // the reply, anything newer, and the assignment / reopen events
         loadList();
       }, function (e) {
+        if (e.message !== 'deleted' && e.message !== 'not_found' && !store('lc_draft_' + convId)) store('lc_draft_' + convId, text);
         if (gen !== S.gen) return;
         var pp = S.pending[cid];
         if (e.message === 'conflict') {
           // Another agent answered since we last looked: don't send twice.
           if (pp) { pp.node.remove(); delete S.pending[cid]; }
           if (V.input && !V.input.value) { V.input.value = text; grow(); }
-          var by = (e.data && e.data.replied_by || []).join(', ') || 'Another agent';
-          showBanner('warn', 'users', by + ' replied while you were typing. Read their reply first — your message was not sent.', [
+          var by = (e.data && e.data.replied_by || []).join(', ');
+          var owner = e.data && e.data.assigned_to;
+          var why = by ? by + ' replied while you were typing. Read their reply first — your message was not sent.'
+            : (owner || 'Another agent') + ' is handling this conversation. Your message was not sent.';
+          showBanner('warn', 'users', why, [
             { label: 'Send anyway', cls: 'primary sm', fn: function () { V.banner.hidden = true; if (V.input) { V.input.value = ''; grow(); } var c2 = uid(); S.pending[c2] = { text: text, node: pendingNode(text) }; V.list.appendChild(S.pending[c2].node); scrollBottom(); sendReply(true, c2); } },
             { label: 'Dismiss', fn: function () { V.banner.hidden = true; } }
           ]);
@@ -1219,7 +1251,7 @@
       viewing: function () { return S.conv; },
       onHeartbeat: function (j, prev) {
         if (S.conv && !S.data) return;
-        if (S.conv) renderPresence(j.viewers);
+        if (S.conv && j.viewing === S.conv) renderPresence(j.viewers);
         if (prev && (prev.latest_visitor_id !== j.latest_visitor_id || prev.unread_msgs !== j.unread_msgs)) {
           loadList();
           if (S.conv) loadMessages(false);

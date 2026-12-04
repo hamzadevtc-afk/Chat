@@ -239,7 +239,7 @@ input[role=switch]:checked::after { transform: translateX(16px); }
 
 /* ---------- inbox ---------- */
 .page-inbox .main { padding: 0; }
-.page-inbox .sound-unlock ~ .shell .inbox { height: calc(100vh - var(--topbar) - 45px); }
+.page-inbox .sound-unlock:not([hidden]) ~ .shell .inbox { height: calc(100vh - var(--topbar) - 45px); height: calc(100dvh - var(--topbar) - 45px); }
 .inbox { display: grid; grid-template-columns: 340px minmax(0, 1fr); height: calc(100vh - var(--topbar)); height: calc(100dvh - var(--topbar)); }
 .conv-list { border-right: 1px solid var(--line); background: var(--card); display: flex; flex-direction: column; min-height: 0; }
 .conv-tools { padding: 12px; display: flex; flex-direction: column; gap: 10px; border-bottom: 1px solid var(--line); }
@@ -368,7 +368,7 @@ input[role=switch]:checked::after { transform: translateX(16px); }
   .sidebar { position: fixed; left: 0; top: var(--topbar); z-index: 30; transform: translateX(-100%); transition: transform .22s var(--ease); height: calc(100% - var(--topbar)); width: min(280px, 85vw); visibility: hidden; }
   .sidebar-open .sidebar { transform: none; visibility: visible; }
   .main { padding: 18px 16px 50px; }
-  .two-col, .grid-fields.cols-2 { grid-template-columns: 1fr; }
+  .two-col, .grid-fields.cols-2 { grid-template-columns: minmax(0, 1fr); }
   .inbox { grid-template-columns: 1fr; }
   .inbox.has-conv .conv-list { display: none; }
   .inbox:not(.has-conv) .conv-view { display: none; }

@@ -150,7 +150,7 @@ function load_messages(int $convId, int $afterId, int $beforeId, array $settings
 {
     $sql = 'SELECT m.id, m.sender, m.body, m.client_id, m.created_at, u.name AS agent_name
             FROM messages m LEFT JOIN users u ON u.id = m.user_id
-            WHERE m.conversation_id = ?';
+            WHERE m.conversation_id = ? AND m.sender IN (\'visitor\', \'agent\')'; // never internal/system rows
     $more = false;
     if ($afterId > 0) {
         $rows = q($sql . ' AND m.id > ? ORDER BY m.id ASC LIMIT 200', [$convId, $afterId])->fetchAll();
@@ -201,6 +201,11 @@ function action_send(array $project, array $settings): never
     $clientId = $clientId !== '' ? $clientId : null;
 
     $conv = find_conversation($pid, (string)($in['token'] ?? ''));
+    if (!$conv && $clientId !== null) {
+        // Serialise retries of the same first message (no token yet) so they can't create two conversations.
+        // Released automatically when the request's connection closes.
+        q('SELECT GET_LOCK(?, 10)', ['lc_first_' . $pid . '_' . $clientId]);
+    }
 
     // Idempotency: a retry of a message the server already stored returns the stored copy.
     if ($clientId !== null) {
@@ -209,7 +214,10 @@ function action_send(array $project, array $settings): never
                 [$conv['visitor_token'], $conv['id'], $clientId])->fetch()
             // First message retried before the visitor received its token: same project, same IP, same random id.
             : q("SELECT m.*, c.visitor_token FROM messages m JOIN conversations c ON c.id = m.conversation_id
-                 WHERE m.client_id = ? AND m.sender = 'visitor' AND c.project_id = ? AND c.ip_address <=> ? AND c.deleted_at IS NULL LIMIT 1",
+                 WHERE m.client_id = ? AND m.sender = 'visitor' AND c.project_id = ? AND c.ip_address <=> ? AND c.deleted_at IS NULL
+                   AND c.created_at >= (UTC_TIMESTAMP() - INTERVAL 15 MINUTE)
+                   AND NOT EXISTS (SELECT 1 FROM messages m2 WHERE m2.conversation_id = c.id AND m2.id <> m.id)
+                 ORDER BY m.id DESC LIMIT 1",
                 [$clientId, $pid, $ip])->fetch();
         if ($dup) {
             json_ok(['token' => $dup['visitor_token'], 'online' => $online, 'duplicate' => true, 'message' => visitor_message_out($dup)]);
@@ -218,6 +226,13 @@ function action_send(array $project, array $settings): never
     $pdo = db();
     $pdo->beginTransaction();
     try {
+        if ($conv) {
+            // Lock the row; if an agent moved it to the Trash a moment ago, start a fresh conversation.
+            $live = q('SELECT id FROM conversations WHERE id = ? AND deleted_at IS NULL FOR UPDATE', [$conv['id']])->fetchColumn();
+            if (!$live) {
+                $conv = null;
+            }
+        }
         if (!$conv) {
             $recent = (int)q('SELECT COUNT(*) FROM conversations WHERE project_id = ? AND ip_address = ? AND created_at >= (UTC_TIMESTAMP() - INTERVAL 1 HOUR)',
                 [$pid, $ip])->fetchColumn();
@@ -270,8 +285,12 @@ function action_send(array $project, array $settings): never
         }
         // Two identical retries racing each other: the unique key stopped the second one.
         if ($clientId !== null && $ex instanceof PDOException && ($ex->errorInfo[1] ?? 0) === 1062) {
-            $dup = q("SELECT m.*, c.visitor_token FROM messages m JOIN conversations c ON c.id = m.conversation_id
-                      WHERE m.client_id = ? AND c.project_id = ? AND m.sender = 'visitor' LIMIT 1", [$clientId, $pid])->fetch();
+            $dup = $conv
+                ? q("SELECT m.*, ? AS visitor_token FROM messages m WHERE m.conversation_id = ? AND m.client_id = ? AND m.sender = 'visitor'",
+                    [$conv['visitor_token'], $conv['id'], $clientId])->fetch()
+                : q("SELECT m.*, c.visitor_token FROM messages m JOIN conversations c ON c.id = m.conversation_id
+                     WHERE m.client_id = ? AND c.project_id = ? AND c.ip_address <=> ? AND m.sender = 'visitor'
+                       AND c.created_at >= (UTC_TIMESTAMP() - INTERVAL 15 MINUTE) ORDER BY m.id DESC LIMIT 1", [$clientId, $pid, $ip])->fetch();
             if ($dup) {
                 json_ok(['token' => $dup['visitor_token'], 'online' => $online, 'duplicate' => true, 'message' => visitor_message_out($dup)]);
             }

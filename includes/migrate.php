@@ -8,7 +8,7 @@
  */
 declare(strict_types=1);
 
-const SCHEMA_VERSION = 2;
+const SCHEMA_VERSION = 3;
 
 /**
  * Called on every request: one primary-key lookup. (No file cache: a cached
@@ -73,6 +73,10 @@ function migrate(): void
         if ($v < 2) {
             migrate_v2();
             q("INSERT INTO settings (name, value) VALUES ('schema_version', '2') ON DUPLICATE KEY UPDATE value = '2'");
+        }
+        if ($v < 3) {
+            migrate_v3();
+            q("INSERT INTO settings (name, value) VALUES ('schema_version', '3') ON DUPLICATE KEY UPDATE value = '3'");
         }
     } finally {
         $pdo->query("SELECT RELEASE_LOCK('lc_migrate')");
@@ -163,4 +167,27 @@ function migrate_v2(): void
                 WHERE unread_for_agent = 0 AND agent_read_id = 0");
     db()->exec("UPDATE conversations c SET visitor_read_id = COALESCE((SELECT MAX(m.id) FROM messages m WHERE m.conversation_id = c.id), 0)
                 WHERE unread_for_visitor = 0 AND visitor_read_id = 0");
+}
+
+/**
+ * v3: v1 stored "Chat closed by <agent>" as visible system messages; move them into
+ * the internal activity log. Indexes for the heartbeat's unread/alert queries.
+ */
+function migrate_v3(): void
+{
+    $rows = q("SELECT m.id, m.conversation_id, m.user_id, m.body, m.created_at, u.name
+               FROM messages m LEFT JOIN users u ON u.id = m.user_id WHERE m.sender = 'system'")->fetchAll();
+    foreach ($rows as $r) {
+        $type = stripos((string)$r['body'], 'reopen') !== false ? 'reopened' : (stripos((string)$r['body'], 'closed') !== false ? 'closed' : null);
+        $actor = $r['name'] ?? (preg_match('/ by (.+)$/', (string)$r['body'], $mm) ? mb_substr($mm[1], 0, 100) : null);
+        q('INSERT INTO conversation_events (conversation_id, user_id, actor_name, type, detail, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+            [$r['conversation_id'], $r['user_id'], $actor, $type ?? 'note', $type ? null : mb_substr((string)$r['body'], 0, 255), $r['created_at']]);
+        q('DELETE FROM messages WHERE id = ?', [$r['id']]);
+    }
+    if (!index_exists('conversations', 'idx_alert')) {
+        db()->exec('ALTER TABLE conversations ADD KEY idx_alert (project_id, deleted_at, last_visitor_message_id)');
+    }
+    if (!index_exists('conversations', 'idx_unread')) {
+        db()->exec('ALTER TABLE conversations ADD KEY idx_unread (project_id, deleted_at, unread_for_agent)');
+    }
 }

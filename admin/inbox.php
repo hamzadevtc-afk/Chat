@@ -32,7 +32,7 @@ layout_start('Inbox', 'inbox', $u, 'page-inbox');
         <?php if (is_admin($u)): ?><button type="button" role="tab" aria-selected="false" data-status="trash" title="Deleted conversations"><?= icon('trash') ?>Trash</button><?php endif; ?>
       </div>
     </div>
-    <div class="conv-items" data-conv-items aria-live="polite" aria-busy="true">
+    <div class="conv-items" data-conv-items aria-busy="true">
       <div class="skeleton"><i style="width:55%"></i><i style="width:85%"></i></div>
       <div class="skeleton"><i style="width:40%"></i><i style="width:75%"></i></div>
       <div class="skeleton"><i style="width:60%"></i><i style="width:80%"></i></div>

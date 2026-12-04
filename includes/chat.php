@@ -147,6 +147,24 @@ function project_team(int $projectId): array
               ORDER BY u.name", [$projectId])->fetchAll();
 }
 
+/**
+ * Unassign conversations whose assignee was deleted, or is an agent who no longer
+ * has access to that project. Call after deleting a user or changing project access.
+ */
+function release_orphaned_assignments(?array $by): int
+{
+    $rows = q("SELECT c.id, c.assigned_user_id, u.name FROM conversations c
+               LEFT JOIN users u ON u.id = c.assigned_user_id
+               WHERE c.assigned_user_id IS NOT NULL AND (u.id IS NULL OR (u.role = 'agent'
+                     AND NOT EXISTS (SELECT 1 FROM project_users pu WHERE pu.project_id = c.project_id AND pu.user_id = u.id)))")->fetchAll();
+    foreach ($rows as $r) {
+        if (q('UPDATE conversations SET assigned_user_id = NULL WHERE id = ? AND assigned_user_id = ?', [$r['id'], $r['assigned_user_id']])->rowCount()) {
+            log_event((int)$r['id'], $by, 'unassigned', ($r['name'] ?? 'a removed user') . ' (no longer has access)');
+        }
+    }
+    return count($rows);
+}
+
 /* ---------------- Trash retention ---------------- */
 
 function trash_retention_days(): int
@@ -158,20 +176,27 @@ function trash_retention_days(): int
 /** Permanently remove conversations that have been in the trash longer than the retention period. Runs at most hourly. */
 function purge_expired_trash(): int
 {
-    $last = (int)q("SELECT value FROM settings WHERE name = 'last_trash_purge'")->fetchColumn();
-    if (time() - $last < 3600) {
+    $now = time();
+    q("INSERT IGNORE INTO settings (name, value) VALUES ('last_trash_purge', '0')");
+    // Claim the hourly slot atomically: only one concurrent request gets rowCount 1.
+    $claimed = q("UPDATE settings SET value = ? WHERE name = 'last_trash_purge' AND CAST(value AS UNSIGNED) <= ?",
+        [(string)$now, $now - 3600])->rowCount();
+    if ($claimed !== 1) {
         return 0;
     }
-    q("INSERT INTO settings (name, value) VALUES ('last_trash_purge', ?) ON DUPLICATE KEY UPDATE value = VALUES(value)", [(string)time()]);
     $days = trash_retention_days();
     if ($days === 0) {
         return 0;
     }
-    $ids = q('SELECT id FROM conversations WHERE deleted_at IS NOT NULL AND deleted_at < (UTC_TIMESTAMP() - INTERVAL ' . $days . ' DAY) LIMIT 200')
-        ->fetchAll(PDO::FETCH_COLUMN);
+    $age = 'deleted_at IS NOT NULL AND deleted_at < (UTC_TIMESTAMP() - INTERVAL ' . $days . ' DAY)';
+    $ids = q("SELECT id FROM conversations WHERE $age LIMIT 1000")->fetchAll(PDO::FETCH_COLUMN);
+    $n = 0;
     foreach ($ids as $id) {
-        q('DELETE FROM conversations WHERE id = ? AND deleted_at IS NOT NULL', [$id]);
-        audit(null, 'purge_expired', 'conversation:' . $id, "in trash longer than $days days");
+        // Re-check the age: it may have been restored (or re-deleted) since the SELECT.
+        if (q("DELETE FROM conversations WHERE id = ? AND $age", [$id])->rowCount() === 1) {
+            audit(null, 'purge_expired', 'conversation:' . $id, "in trash longer than $days days");
+            $n++;
+        }
     }
-    return count($ids);
+    return $n;
 }

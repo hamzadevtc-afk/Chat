@@ -83,6 +83,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $pdo->rollBack();
             throw $ex;
         }
+        release_orphaned_assignments($u);
         flash($project ? 'Project saved. Changes show on the website within a page load.' : 'Project created. Copy the embed code below into the website.');
         redirect('project.php?id=' . $id . ($project ? '' : '#embed'));
     }
