@@ -70,7 +70,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 db()->query('SELECT 1');
             } catch (Throwable $ex) {
                 error_log('install db test: ' . $ex->getMessage());
-                $errors[] = 'Could not connect to the database: ' . preg_replace('/^SQLSTATE\[[^\]]*\]\s*/', '', $ex->getMessage());
+                $msg = preg_replace('/^SQLSTATE\[[^\]]*\]\s*/', '', $ex->getMessage());
+                $errors[] = 'Could not connect to the database: ' . $msg;
+                if (str_contains($msg, '1045')) {
+                    $errors[] = 'Access denied usually means the password does not match, or the browser autofilled a saved password into the database password box. '
+                        . 'Reset the database user\'s password in your hosting panel, then paste it here. Names are case-sensitive. '
+                        . 'On Hostinger, use localhost as the host.';
+                }
             }
         }
     }
@@ -125,7 +131,7 @@ $v = fn(string $k, string $d = '') => e($_POST[$k] ?? $d);
       <label>MySQL host<input name="db_host" required value="<?= $v('db_host', 'localhost') ?>"></label>
       <label>Database name<input name="db_name" required value="<?= $v('db_name') ?>"></label>
       <label>Database user<input name="db_user" required value="<?= $v('db_user') ?>"></label>
-      <label>Database password<input name="db_pass" type="password" autocomplete="off"></label>
+      <label>Database password <small class="muted">(paste it from your hosting panel; don't let the browser autofill it)</small><input name="db_pass" type="password" autocomplete="new-password" data-lpignore="true" data-1p-ignore></label>
       <label>Port<input name="db_port" type="number" value="<?= $v('db_port', '3306') ?>"></label>
       <label>Site address (this folder)<input name="base_url" required value="<?= $v('base_url', $guessBase) ?>"></label>
       <label class="check"><input type="checkbox" name="cloudflare" value="1" <?= !empty($_POST['cloudflare']) ? 'checked' : '' ?>> This site is behind Cloudflare</label>
@@ -134,7 +140,7 @@ $v = fn(string $k, string $d = '') => e($_POST[$k] ?? $d);
     <label>Dashboard name<input name="app_name" value="<?= $v('app_name', 'Live Chat') ?>" maxlength="60"></label>
     <label>Your name<input name="name" required maxlength="100" value="<?= $v('name') ?>"></label>
     <label>Email (your login)<input name="email" type="email" required maxlength="190" value="<?= $v('email') ?>"></label>
-    <label>Password (10+ characters)<input name="password" type="password" required minlength="10"></label>
+    <label>Password (10+ characters)<input name="password" type="password" required minlength="10" autocomplete="new-password"></label>
     <button class="btn primary">Install</button>
   </form>
 <?php endif; ?>
