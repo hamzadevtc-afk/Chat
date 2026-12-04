@@ -10,7 +10,7 @@ declare(strict_types=1);
 const LC_INSTALLER = true;
 require __DIR__ . '/includes/bootstrap.php';
 
-$cfgFile = __DIR__ . '/config.php';
+$cfgFile = CONFIG_FILE;
 $needConfig = !is_file($cfgFile);
 $errors = [];
 $done = false;
@@ -83,6 +83,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             foreach (require __DIR__ . '/includes/schema.php' as $sql) {
                 db()->exec($sql);
             }
+            migrate(); // brings a fresh install to the latest schema version
             q("INSERT INTO users (name, email, password_hash, role, created_at) VALUES (?, ?, ?, 'admin', UTC_TIMESTAMP())",
                 [$name, $email, password_hash($pass, PASSWORD_DEFAULT)]);
             q('INSERT INTO settings (name, value) VALUES (?, ?)', ['app_name', $appName]);

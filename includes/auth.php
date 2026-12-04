@@ -4,11 +4,18 @@ declare(strict_types=1);
 const SESSION_IDLE_SECONDS = 8 * 3600;
 const LOGIN_MAX_FAILS = 5;
 const LOGIN_LOCK_MINUTES = 15;
+const LOGIN_MAX_FAILS_PER_IP = 20;
 
 function start_session(): void
 {
     if (session_status() === PHP_SESSION_ACTIVE) {
         return;
+    }
+    // Dashboard pages must never be framed by another site (clickjacking).
+    if (!headers_sent()) {
+        header('X-Frame-Options: SAMEORIGIN');
+        header("Content-Security-Policy: frame-ancestors 'self'");
+        header('Referrer-Policy: same-origin');
     }
     session_name('lcsid');
     session_set_cookie_params([
@@ -39,7 +46,10 @@ function current_user(): ?array
     }
     $user = null;
     if (!empty($_SESSION['uid'])) {
-        $row = q('SELECT id, name, email, role, is_away, last_seen_at FROM users WHERE id = ?', [(int)$_SESSION['uid']])->fetch();
+        $row = q('SELECT * FROM users WHERE id = ?', [(int)$_SESSION['uid']])->fetch();
+        if ($row) {
+            unset($row['password_hash']);
+        }
         $user = $row ?: null;
         if (!$user) {
             unset($_SESSION['uid']);
@@ -140,7 +150,15 @@ function login_locked(string $email, string $ip): bool
         'SELECT COUNT(*) FROM login_attempts WHERE email = ? AND ip_address = ? AND created_at >= (UTC_TIMESTAMP() - INTERVAL ' . LOGIN_LOCK_MINUTES . ' MINUTE)',
         [$email, $ip]
     )->fetchColumn();
-    return $n >= LOGIN_MAX_FAILS;
+    if ($n >= LOGIN_MAX_FAILS) {
+        return true;
+    }
+    // Password spraying: many emails from one IP.
+    $ipFails = (int)q(
+        'SELECT COUNT(*) FROM login_attempts WHERE ip_address = ? AND created_at >= (UTC_TIMESTAMP() - INTERVAL ' . LOGIN_LOCK_MINUTES . ' MINUTE)',
+        [$ip]
+    )->fetchColumn();
+    return $ipFails >= LOGIN_MAX_FAILS_PER_IP;
 }
 
 /** Returns the user on success, or an error string. */

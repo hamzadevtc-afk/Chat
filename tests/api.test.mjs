@@ -1,0 +1,379 @@
+// API / backend tests. Run: node --test tests/api.test.mjs   (see tests/README.md)
+import { test, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { join } from 'node:path';
+import { freshInstall, Client, Visitor, sql, one, sleep, writeConfig, startServer, ROOT } from './lib.mjs';
+
+let E, admin, sam, kim, olly, base;
+const ORIGIN = 'https://www.example.test';
+
+before(async () => {
+  E = await freshInstall();
+  base = E.server.url;
+  admin = new Client(base); sam = new Client(base); kim = new Client(base); olly = new Client(base);
+  await admin.login('admin@example.test', 'adminpass123');
+  await sam.login('sam@example.test', 'agentpass123');
+  await kim.login('kim@example.test', 'agentpass123');
+  await olly.login('olly@example.test', 'agentpass123');
+});
+after(() => {
+  E.server.stop();
+  assert.deepEqual(E.server.errors, [], 'PHP warnings/errors during the run');
+});
+
+/* ---------------- install + schema ---------------- */
+test('installer ran migrations to the latest schema', () => {
+  assert.equal(one(E.cfg, "SELECT value FROM settings WHERE name='schema_version'").value, '2');
+  for (const t of ['conversation_events', 'conversation_viewers', 'audit_log']) {
+    assert.equal(sql(E.cfg, `SHOW TABLES LIKE '${t}'`).length, 1, t);
+  }
+});
+test('installer refuses to run twice', async () => {
+  const r = await new Client(base).req('/install.php');
+  assert.equal(r.status, 403);
+});
+
+/* ---------------- widget API: access control ---------------- */
+test('widget config: allowed origin, foreign origin and suffix spoof', async () => {
+  assert.equal((await new Visitor(base, E.keys.Alpha, ORIGIN).call('config')).status, 200);
+  assert.equal((await new Visitor(base, E.keys.Alpha, 'https://evil.test').call('config')).status, 403);
+  assert.equal((await new Visitor(base, E.keys.Alpha, 'https://example.test.evil.com').call('config')).status, 403);
+  assert.equal((await new Visitor(base, 'pk_cccccccccccccccccccccccc', ORIGIN).call('config')).status, 404);
+  const cfg = (await new Visitor(base, E.keys.Alpha, ORIGIN).call('config')).json.config;
+  assert.equal(cfg.greeting_enabled, 'on');
+  assert.match(cfg.greeting_text, /We're here to help/);
+});
+
+/* ---------------- persistence + idempotency ---------------- */
+test('send is idempotent: a retried client_id stores the message once', async () => {
+  const v = new Visitor(base, E.keys.Alpha, ORIGIN, '10.1.0.1');
+  const a = await v.send('first message', { client_id: 'retry-test-0001' });
+  assert.equal(a.status, 200);
+  // Retry before the visitor got its token (response lost): same conversation, same message.
+  const tokenless = new Visitor(base, E.keys.Alpha, ORIGIN, '10.1.0.1');
+  const b = await tokenless.send('first message', { client_id: 'retry-test-0001' });
+  assert.equal(b.json.duplicate, true);
+  assert.equal(b.json.token, a.json.token);
+  assert.equal(b.json.message.id, a.json.message.id);
+  // Retry with the token.
+  const c = await v.send('first message', { client_id: 'retry-test-0001' });
+  assert.equal(c.json.message.id, a.json.message.id);
+  const n = one(E.cfg, "SELECT COUNT(*) n FROM messages WHERE client_id='retry-test-0001'").n;
+  assert.equal(+n, 1);
+  // Concurrent identical retries.
+  const rs = await Promise.all([1, 2, 3, 4].map(() => v.send('burst', { client_id: 'retry-burst-0002' })));
+  assert.ok(rs.every(r => r.status === 200));
+  assert.equal(new Set(rs.map(r => r.json.message.id)).size, 1);
+  assert.equal(+one(E.cfg, "SELECT COUNT(*) n FROM messages WHERE client_id='retry-burst-0002'").n, 1);
+});
+
+test('rejects malformed client ids, empty and oversized messages', async () => {
+  const v = new Visitor(base, E.keys.Alpha, ORIGIN, '10.1.0.2');
+  assert.equal((await v.send('x', { client_id: 'bad id!' })).status, 422);
+  assert.equal((await v.send('   ')).status, 422);
+  assert.equal((await v.send('x'.repeat(2001))).status, 422);
+});
+
+test('history: latest page of 50, older pages on demand, nothing lost', async () => {
+  const v = new Visitor(base, E.keys.Alpha, ORIGIN, '10.1.0.3');
+  await v.send('m0');
+  const cid = one(E.cfg, `SELECT conversation_id c FROM messages m JOIN conversations c ON c.id=m.conversation_id WHERE c.visitor_token='${v.token}' LIMIT 1`).c;
+  sql(E.cfg, `INSERT INTO messages (conversation_id, sender, body, created_at) WITH RECURSIVE s(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < 64) SELECT ${cid}, 'visitor', CONCAT('bulk ', n), UTC_TIMESTAMP() FROM s`);
+  const p = await v.poll();
+  assert.equal(p.json.messages.length, 50);
+  assert.equal(p.json.has_more, true);
+  const h = await v.call('history', { token: v.token, before_id: p.json.messages[0].id });
+  assert.equal(h.json.messages.length, 15);
+  assert.equal(h.json.has_more, false);
+  const all = [...h.json.messages, ...p.json.messages].map(m => m.id);
+  assert.equal(new Set(all).size, 65);
+  // Dashboard paging too
+  const d1 = await admin.api('messages', { conversation_id: cid });
+  assert.equal(d1.json.messages.length, 50);
+  assert.equal(d1.json.has_more_before, true);
+  const d2 = await admin.api('messages', { conversation_id: cid, before_id: d1.json.messages[0].id });
+  assert.equal(d2.json.messages.length, 15);
+});
+
+test('rate limits still apply (20 msgs/min per chat, 5 new chats/hour per IP)', async () => {
+  const v = new Visitor(base, E.keys.Alpha, ORIGIN, '10.9.9.9');
+  for (let i = 0; i < 20; i++) assert.equal((await v.send('spam ' + i)).status, 200);
+  assert.equal((await v.send('spam 21')).status, 429);
+  for (let i = 0; i < 4; i++) assert.equal((await new Visitor(base, E.keys.Alpha, ORIGIN, '10.9.9.9').send('new ' + i)).status, 200);
+  assert.equal((await new Visitor(base, E.keys.Alpha, ORIGIN, '10.9.9.9').send('sixth')).status, 429);
+});
+
+/* ---------------- dashboard API: auth + RBAC ---------------- */
+test('dashboard API requires login, CSRF and the right method', async () => {
+  assert.equal((await new Client(base).api('heartbeat', {}, 'POST')).status, 401);
+  const noCsrf = await admin.req('/admin/api.php?action=heartbeat', { method: 'POST', form: {} });
+  assert.equal(noCsrf.status, 403);
+  assert.equal((await admin.api('reply', {})).status, 405);
+  assert.equal((await admin.api('nope')).status, 400);
+});
+
+test('agents only reach their projects (missing and forbidden look the same)', async () => {
+  const v = new Visitor(base, E.keys.Alpha, ORIGIN, '10.2.0.1');
+  await v.send('alpha visitor');
+  const cid = +one(E.cfg, `SELECT id FROM conversations WHERE visitor_token='${v.token}'`).id;
+  assert.equal((await olly.api('messages', { conversation_id: cid })).status, 404);
+  assert.equal((await olly.api('messages', { conversation_id: 999999 })).status, 404);
+  assert.equal((await olly.api('reply', { conversation_id: cid, body: 'hi' }, 'POST')).status, 404);
+  const list = await olly.api('conversations', { status: 'all' });
+  assert.ok(list.json.conversations.every(c => c.project_id === E.pj.Beta));
+  assert.equal((await olly.api('conversations', { project_id: E.pj.Alpha })).status, 404);
+});
+
+/* ---------------- notifications ---------------- */
+test('heartbeat alerts: baseline, then exactly the new visitor message', async () => {
+  const hb0 = await sam.api('heartbeat', {}, 'POST');
+  const base0 = hb0.json.latest_visitor_id;
+  assert.deepEqual(hb0.json.alerts, []); // first call: no backlog flood
+  const v = new Visitor(base, E.keys.Alpha, ORIGIN, '10.3.0.1');
+  const s = await v.send('Need help with billing');
+  const hb1 = await sam.api('heartbeat', { since: base0 }, 'POST');
+  const a = hb1.json.alerts.find(x => x.message_id === s.json.message.id);
+  assert.ok(a, 'alert for the new message');
+  assert.equal(a.preview, 'Need help with billing');
+  // Another agent on the same project gets it too; an agent without access does not.
+  assert.ok((await kim.api('heartbeat', { since: base0 }, 'POST')).json.alerts.some(x => x.message_id === s.json.message.id));
+  assert.ok(!(await olly.api('heartbeat', { since: base0 }, 'POST')).json.alerts.some(x => x.message_id === s.json.message.id));
+  // Already-alerted id → nothing new.
+  assert.equal((await sam.api('heartbeat', { since: hb1.json.latest_visitor_id }, 'POST')).json.alerts.length, 0);
+  assert.ok(hb1.json.unread_chats >= 1);
+});
+
+test('notification preferences are validated and stored per user', async () => {
+  const r = await sam.api('set_prefs', { sound: 0, volume: 150, tone: 'siren', desktop: 1, only_mine: 1 }, 'POST');
+  assert.deepEqual(r.json.prefs, { sound: false, volume: 100, tone: 'chime', desktop: true, only_mine: true });
+  const hb = await sam.api('heartbeat', {}, 'POST');
+  assert.equal(hb.json.prefs.volume, 100);
+  assert.equal((await kim.api('heartbeat', {}, 'POST')).json.prefs.volume, 70, 'other users keep defaults');
+  await sam.api('set_prefs', { sound: 1, volume: 70, only_mine: 0 }, 'POST');
+});
+
+/* ---------------- presence, activity log, typing, read receipts ---------------- */
+test('presence + activity log: joined, typing, left — no duplicate events', async () => {
+  const v = new Visitor(base, E.keys.Alpha, ORIGIN, '10.4.0.1');
+  await v.send('hello?');
+  const cid = +one(E.cfg, `SELECT id FROM conversations WHERE visitor_token='${v.token}'`).id;
+  await Promise.all([1, 2, 3].map(() => sam.api('heartbeat', { viewing: cid }, 'POST'))); // parallel tabs
+  const m = await kim.api('messages', { conversation_id: cid });
+  assert.deepEqual(m.json.viewers.map(x => x.name), ['Sam Agent']);
+  assert.equal(m.json.events.filter(e => e.type === 'joined' && e.actor === 'Sam Agent').length, 1);
+  // typing is visible to other agents and (anonymously) to the visitor
+  await sam.api('heartbeat', { viewing: cid, typing: 1 }, 'POST');
+  assert.equal((await kim.api('messages', { conversation_id: cid })).json.viewers[0].typing, true);
+  assert.equal((await v.poll()).json.typing, true);
+  // a hidden tab (no `viewing` param) does not make Sam leave
+  await sam.api('heartbeat', {}, 'POST');
+  assert.equal((await kim.api('messages', { conversation_id: cid })).json.viewers.length, 1);
+  // another tab / page reporting a different (or no) conversation does not make Sam leave this one
+  await sam.api('heartbeat', { viewing: 0 }, 'POST');
+  assert.equal((await kim.api('messages', { conversation_id: cid })).json.viewers.length, 1);
+  // explicit leave logs "left" exactly once, even when sent twice (e.g. beacon + fetch)
+  await Promise.all([sam.api('leave', { conversation_id: cid }, 'POST'), sam.api('leave', { conversation_id: cid }, 'POST')]);
+  const ev = (await kim.api('messages', { conversation_id: cid })).json.events;
+  assert.equal(ev.filter(e => e.type === 'left' && e.actor === 'Sam Agent').length, 1);
+  assert.equal((await v.poll()).json.typing, false);
+});
+
+test('stale viewers are pruned and logged as left', async () => {
+  const v = new Visitor(base, E.keys.Alpha, ORIGIN, '10.4.0.2');
+  await v.send('stale test');
+  const cid = +one(E.cfg, `SELECT id FROM conversations WHERE visitor_token='${v.token}'`).id;
+  await kim.api('heartbeat', { viewing: cid }, 'POST');
+  sql(E.cfg, `UPDATE conversation_viewers SET last_seen_at = UTC_TIMESTAMP() - INTERVAL 5 MINUTE WHERE conversation_id=${cid}`);
+  await sam.api('heartbeat', {}, 'POST');
+  const ev = (await admin.api('messages', { conversation_id: cid })).json.events;
+  assert.equal(ev.filter(e => e.type === 'left').length, 1);
+  assert.equal(+one(E.cfg, `SELECT COUNT(*) n FROM conversation_viewers WHERE conversation_id=${cid}`).n, 0);
+});
+
+test('read receipts: agent read → visitor sees Seen; visitor read → agent sees Seen', async () => {
+  const v = new Visitor(base, E.keys.Alpha, ORIGIN, '10.4.0.3');
+  const s = await v.send('can you read me');
+  const cid = +one(E.cfg, `SELECT id FROM conversations WHERE visitor_token='${v.token}'`).id;
+  assert.ok((await v.poll()).json.agent_read_id < s.json.message.id);
+  await sam.api('messages', { conversation_id: cid });
+  assert.ok((await v.poll()).json.agent_read_id >= s.json.message.id);
+  const r = await sam.api('reply', { conversation_id: cid, body: 'yes', client_id: 'readrcpt-0001' }, 'POST');
+  assert.ok((await sam.api('messages', { conversation_id: cid })).json.conversation.visitor_read_id < r.json.message.id);
+  await v.poll({ seen: 1 });
+  assert.ok((await sam.api('messages', { conversation_id: cid })).json.conversation.visitor_read_id >= r.json.message.id);
+});
+
+/* ---------------- replies: idempotency, conflicts, assignment ---------------- */
+test('agent reply is idempotent and refuses to answer over a colleague', async () => {
+  const v = new Visitor(base, E.keys.Alpha, ORIGIN, '10.5.0.1');
+  await v.send('who will answer?');
+  const cid = +one(E.cfg, `SELECT id FROM conversations WHERE visitor_token='${v.token}'`).id;
+  const m0 = await kim.api('messages', { conversation_id: cid });
+  const seenId = m0.json.messages.at(-1).id;
+  const r1 = await sam.api('reply', { conversation_id: cid, body: 'Sam here', client_id: 'samreply-0001', last_seen_id: seenId }, 'POST');
+  const r1b = await sam.api('reply', { conversation_id: cid, body: 'Sam here', client_id: 'samreply-0001', last_seen_id: seenId }, 'POST');
+  assert.equal(r1b.json.duplicate, true);
+  assert.equal(r1b.json.message.id, r1.json.message.id);
+  // Kim composed against an older view → conflict, not a double answer
+  const k = await kim.api('reply', { conversation_id: cid, body: 'Kim here', client_id: 'kimreply-0001', last_seen_id: seenId }, 'POST');
+  assert.equal(k.status, 409);
+  assert.deepEqual(k.json.replied_by, ['Sam Agent']);
+  assert.equal(+one(E.cfg, `SELECT COUNT(*) n FROM messages WHERE client_id='kimreply-0001'`).n, 0);
+  const kf = await kim.api('reply', { conversation_id: cid, body: 'Kim here', client_id: 'kimreply-0001', last_seen_id: seenId, force: 1 }, 'POST');
+  assert.equal(kf.status, 200);
+  // first reply auto-assigns + logs events
+  const d = (await admin.api('messages', { conversation_id: cid })).json;
+  assert.equal(d.conversation.assigned_to, 'Sam Agent');
+  assert.ok(d.events.some(e => e.type === 'assigned' && e.detail === 'Sam Agent'));
+  assert.equal(d.events.filter(e => e.type === 'replied').length, 2); // Sam + Kim, once each
+});
+
+test('assignment rules: agents take or release only; admins assign; stale changes refused', async () => {
+  const v = new Visitor(base, E.keys.Alpha, ORIGIN, '10.5.0.2');
+  await v.send('assign me');
+  const cid = +one(E.cfg, `SELECT id FROM conversations WHERE visitor_token='${v.token}'`).id;
+  assert.equal((await sam.api('assign', { conversation_id: cid, user_id: E.ids.sam, expect: 0 }, 'POST')).status, 200);
+  assert.equal((await kim.api('assign', { conversation_id: cid, user_id: E.ids.kim }, 'POST')).status, 403);
+  assert.equal((await kim.api('assign', { conversation_id: cid, user_id: 0 }, 'POST')).status, 403);
+  assert.equal((await admin.api('assign', { conversation_id: cid, user_id: E.ids.kim, expect: 0 }, 'POST')).status, 409);
+  assert.equal((await admin.api('assign', { conversation_id: cid, user_id: E.ids.olly }, 'POST')).status, 422, 'olly has no access to Alpha');
+  assert.equal((await admin.api('assign', { conversation_id: cid, user_id: E.ids.kim, expect: E.ids.sam }, 'POST')).status, 200);
+  assert.equal((await kim.api('assign', { conversation_id: cid, user_id: 0 }, 'POST')).status, 200);
+  const ev = (await admin.api('messages', { conversation_id: cid })).json.events.map(e => e.type + ':' + (e.detail || ''));
+  assert.deepEqual(ev.filter(x => /assigned/.test(x)), ['assigned:Sam Agent', 'assigned:Kim Agent', 'unassigned:Kim Agent']);
+  const mine = await sam.api('conversations', { status: 'unassigned', project_id: E.pj.Alpha });
+  assert.ok(mine.json.conversations.some(c => c.id === cid));
+});
+
+test('close/reopen are activity events, not visitor-visible system messages', async () => {
+  const v = new Visitor(base, E.keys.Alpha, ORIGIN, '10.5.0.3');
+  await v.send('close me');
+  const cid = +one(E.cfg, `SELECT id FROM conversations WHERE visitor_token='${v.token}'`).id;
+  await sam.api('set_status', { conversation_id: cid, status: 'closed' }, 'POST');
+  await sam.api('set_status', { conversation_id: cid, status: 'closed' }, 'POST'); // no-op, no duplicate event
+  const p = await v.poll();
+  assert.equal(p.json.status, 'closed');
+  assert.ok(p.json.messages.every(m => m.sender !== 'system'));
+  const ev = (await admin.api('messages', { conversation_id: cid })).json.events;
+  assert.equal(ev.filter(e => e.type === 'closed').length, 1);
+  await v.send('back again'); // visitor writing reopens it
+  assert.equal((await v.poll()).json.status, 'open');
+});
+
+/* ---------------- soft delete / undo / purge ---------------- */
+test('delete is soft, restorable, audited; purge needs trash + typed confirmation', async () => {
+  const v = new Visitor(base, E.keys.Alpha, ORIGIN, '10.6.0.1');
+  await v.send('please keep my history');
+  await v.send('second message');
+  const cid = +one(E.cfg, `SELECT id FROM conversations WHERE visitor_token='${v.token}'`).id;
+  assert.equal((await sam.api('delete_conversation', { conversation_id: cid }, 'POST')).status, 403);
+  const del = await admin.api('delete_conversation', { conversation_id: cid }, 'POST');
+  assert.equal(del.status, 200);
+  assert.equal(del.json.retention_days, 30);
+  // data preserved
+  assert.equal(+one(E.cfg, `SELECT COUNT(*) n FROM messages WHERE conversation_id=${cid}`).n, 2);
+  // hidden from inbox + visitor + agents' replies
+  assert.ok(!(await admin.api('conversations', { status: 'all' })).json.conversations.some(c => c.id === cid));
+  assert.ok((await admin.api('conversations', { status: 'trash' })).json.conversations.some(c => c.id === cid && c.deleted_by === 'Ada Admin'));
+  assert.equal((await v.poll()).status, 404);
+  assert.equal((await sam.api('reply', { conversation_id: cid, body: 'x' }, 'POST')).status, 409);
+  // undo
+  assert.equal((await admin.api('restore_conversation', { conversation_id: cid }, 'POST')).status, 200);
+  assert.equal((await v.poll()).json.messages.length, 2);
+  const ev = (await admin.api('messages', { conversation_id: cid })).json.events.map(e => e.type);
+  assert.ok(ev.includes('deleted') && ev.includes('restored'));
+  // purge rules
+  assert.equal((await admin.api('purge_conversation', { conversation_id: cid, confirm: 'DELETE' }, 'POST')).status, 409, 'not in trash');
+  await admin.api('delete_conversation', { conversation_id: cid }, 'POST');
+  assert.equal((await admin.api('purge_conversation', { conversation_id: cid }, 'POST')).status, 422);
+  assert.equal((await sam.api('purge_conversation', { conversation_id: cid, confirm: 'DELETE' }, 'POST')).status, 403);
+  assert.equal((await admin.api('purge_conversation', { conversation_id: cid, confirm: 'DELETE' }, 'POST')).status, 200);
+  assert.equal(sql(E.cfg, `SELECT id FROM conversations WHERE id=${cid}`).length, 0);
+  const audit = sql(E.cfg, `SELECT action, actor_name FROM audit_log WHERE target='conversation:${cid}' ORDER BY id`).map(a => a.action);
+  assert.deepEqual(audit, ['delete', 'restore', 'delete', 'purge']);
+  // visitor writing after a delete starts a NEW conversation; the deleted one stays deleted
+});
+
+test('visitor writing to a trashed conversation starts a new one', async () => {
+  const v = new Visitor(base, E.keys.Alpha, ORIGIN, '10.6.0.2');
+  await v.send('one');
+  const old = +one(E.cfg, `SELECT id FROM conversations WHERE visitor_token='${v.token}'`).id;
+  await admin.api('delete_conversation', { conversation_id: old }, 'POST');
+  const r = await v.send('two');
+  assert.equal(r.status, 200);
+  assert.notEqual(r.json.token, undefined);
+  const now = +one(E.cfg, `SELECT conversation_id c FROM messages WHERE id=${r.json.message.id}`).c;
+  assert.notEqual(now, old);
+  assert.ok(one(E.cfg, `SELECT deleted_at FROM conversations WHERE id=${old}`).deleted_at);
+});
+
+test('trash retention purges expired conversations and records it', async () => {
+  const v = new Visitor(base, E.keys.Alpha, ORIGIN, '10.6.0.3');
+  await v.send('old');
+  const cid = +one(E.cfg, `SELECT id FROM conversations WHERE visitor_token='${v.token}'`).id;
+  await admin.api('delete_conversation', { conversation_id: cid }, 'POST');
+  sql(E.cfg, `UPDATE conversations SET deleted_at = UTC_TIMESTAMP() - INTERVAL 40 DAY WHERE id=${cid}`);
+  sql(E.cfg, `DELETE FROM settings WHERE name='last_trash_purge'`);
+  await admin.api('heartbeat', {}, 'POST');
+  assert.equal(sql(E.cfg, `SELECT id FROM conversations WHERE id=${cid}`).length, 0);
+  assert.equal(one(E.cfg, `SELECT action FROM audit_log WHERE target='conversation:${cid}' ORDER BY id DESC LIMIT 1`).action, 'purge_expired');
+});
+
+/* ---------------- auth hardening ---------------- */
+test('logout needs POST + CSRF; GET does not log you out', async () => {
+  const c = new Client(base);
+  await c.login('kim@example.test', 'agentpass123');
+  await c.req('/admin/logout.php');
+  assert.equal((await c.api('heartbeat', {}, 'POST')).status, 200);
+  await c.req('/admin/logout.php', { method: 'POST', form: { _csrf: c.csrf } });
+  assert.equal((await c.api('heartbeat', {}, 'POST')).status, 401);
+});
+
+test('dashboard pages send anti-framing headers', async () => {
+  const r = await admin.req('/admin/inbox.php');
+  assert.equal(r.headers.get('x-frame-options'), 'SAMEORIGIN');
+  assert.match(r.headers.get('content-security-policy') || '', /frame-ancestors 'self'/);
+});
+
+test('login is throttled per IP across different emails (spraying)', async () => {
+  const ip = { 'x-test-ip': '10.66.0.1' };
+  for (let i = 0; i < 20; i++) {
+    const c = new Client(base, ip);
+    await c.page('/admin/login.php');
+    await c.req('/admin/login.php', { method: 'POST', form: { _csrf: c.csrf, email: `nobody${i}@example.test`, password: 'wrong' } });
+  }
+  const c = new Client(base, ip);
+  await c.page('/admin/login.php');
+  const r = await c.req('/admin/login.php', { method: 'POST', form: { _csrf: c.csrf, email: 'admin@example.test', password: 'adminpass123' } });
+  assert.match(r.text, /Too many failed attempts/);
+  const other = new Client(base, { 'x-test-ip': '10.66.0.2' });
+  await other.login('admin@example.test', 'adminpass123');
+  assert.equal((await other.api('heartbeat', {}, 'POST')).status, 200);
+});
+
+/* ---------------- upgrade path from v1 ---------------- */
+test('an existing v1 database upgrades itself on the first request, idempotently', async () => {
+  const cfg = writeConfig('v1', 'lc_t_v1', 8096);
+  const env = { ...process.env, LC_CONFIG: cfg };
+  execFileSync('php', [join(ROOT, 'tests', 'sql.php'), '--create-db'], { env });
+  execFileSync('php', [join(ROOT, 'tests', 'sql.php'), '--schema-v1'], { env });
+  sql(cfg, `INSERT INTO projects (name, public_key, header_title, welcome_message, away_message, created_at) VALUES ('Old', 'pk_dddddddddddddddddddddddd', 'h', 'w', 'a', UTC_TIMESTAMP())`);
+  sql(cfg, `INSERT INTO conversations (project_id, visitor_token, status, last_message_at, created_at) VALUES (1, REPEAT('a',64), 'open', UTC_TIMESTAMP(), UTC_TIMESTAMP())`);
+  sql(cfg, `INSERT INTO messages (conversation_id, sender, body, created_at) VALUES (1, 'visitor', 'legacy hello', UTC_TIMESTAMP())`);
+  const srv = await startServer(cfg, 8096);
+  try {
+    const v = new Visitor(srv.url, 'pk_dddddddddddddddddddddddd', 'https://anything.test');
+    v.token = 'a'.repeat(64);
+    const p = await v.poll();
+    assert.equal(p.status, 200);
+    assert.equal(p.json.messages[0].body, 'legacy hello');
+    assert.equal(one(cfg, "SELECT value FROM settings WHERE name='schema_version'").value, '2');
+    assert.equal(+one(cfg, 'SELECT last_visitor_message_id x FROM conversations WHERE id=1').x, 1);
+    // run the migration again from scratch: no errors, no duplicate indexes
+    sql(cfg, "DELETE FROM settings WHERE name='schema_version'");
+    assert.equal((await v.poll()).status, 200);
+    assert.equal(sql(cfg, "SHOW INDEX FROM messages WHERE Key_name='uq_client'").length, 2);
+    assert.deepEqual(srv.errors, []);
+  } finally { srv.stop(); }
+});

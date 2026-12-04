@@ -3,7 +3,9 @@
  * Public Widget API (spec section 7).
  *   GET  ?action=config    key
  *   POST ?action=send      key, token, body, name, email, page_url, referrer
+ *   POST ?action=send      … client_id (retry-safe idempotency key)
  *   POST ?action=poll      key, token, after_id, seen
+ *   POST ?action=history   key, token, before_id   (older messages, lazy loading)
  *   POST ?action=identify  key, token, name, email
  * GET / form-encoded POST only, so browsers never send a CORS pre-flight.
  */
@@ -13,6 +15,7 @@ require __DIR__ . '/../includes/bootstrap.php';
 const MSG_MAX = 2000;
 const MSG_PER_MIN = 20;
 const NEW_CONV_PER_HOUR = 5;
+const PAGE = 50;
 
 header('Content-Type: application/json; charset=utf-8');
 header('Cache-Control: no-store');
@@ -28,7 +31,7 @@ $action = (string)($_GET['action'] ?? '');
 $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
 $in = $method === 'POST' ? $_POST : $_GET;
 
-if (!in_array($action, ['config', 'send', 'poll', 'identify'], true)) {
+if (!in_array($action, ['config', 'send', 'poll', 'history', 'identify'], true)) {
     json_err('unknown_action', 400);
 }
 if ($action === 'config' ? $method !== 'GET' : $method !== 'POST') {
@@ -75,15 +78,30 @@ try {
                 json_err('not_found', 404);
             }
             $after = max(0, (int)($in['after_id'] ?? 0));
-            if (!empty($in['seen']) && (int)$conv['unread_for_visitor'] > 0) {
-                q('UPDATE conversations SET unread_for_visitor = 0 WHERE id = ?', [$conv['id']]);
+            [$msgs, $more] = load_messages((int)$conv['id'], $after, 0, $settings);
+            if (!empty($in['seen'])) {
+                $maxId = $msgs ? max(array_column($msgs, 'id')) : 0;
+                if ((int)$conv['unread_for_visitor'] > 0 || $maxId > (int)$conv['visitor_read_id']) {
+                    q('UPDATE conversations SET unread_for_visitor = 0, visitor_read_id = GREATEST(visitor_read_id, ?) WHERE id = ?', [$maxId, $conv['id']]);
+                }
             }
             json_ok([
-                'online'   => project_online($pid),
-                'status'   => $conv['status'],
-                'visitor'  => ['name' => $conv['visitor_name'], 'email' => $conv['visitor_email']],
-                'messages' => load_messages((int)$conv['id'], $after, $settings),
+                'online'        => project_online($pid),
+                'status'        => $conv['status'],
+                'visitor'       => ['name' => $conv['visitor_name'], 'email' => $conv['visitor_email']],
+                'messages'      => $msgs,
+                'has_more'      => $more,
+                'agent_read_id' => (int)$conv['agent_read_id'], // "Seen" ticks on the visitor's messages
+                'typing'        => agent_typing((int)$conv['id']),
             ]);
+
+        case 'history':
+            $conv = find_conversation($pid, (string)($in['token'] ?? ''));
+            if (!$conv) {
+                json_err('not_found', 404);
+            }
+            [$msgs, $more] = load_messages((int)$conv['id'], 0, max(1, (int)($in['before_id'] ?? 0)), $settings);
+            json_ok(['messages' => $msgs, 'has_more' => $more]);
 
         case 'identify':
             $conv = find_conversation($pid, (string)($in['token'] ?? ''));
@@ -107,7 +125,8 @@ function find_conversation(int $projectId, string $token): ?array
     if (!preg_match('/^[a-f0-9]{64}$/', $token)) {
         return null;
     }
-    return q('SELECT * FROM conversations WHERE project_id = ? AND visitor_token = ?', [$projectId, $token])->fetch() ?: null;
+    // A deleted (trashed) conversation is invisible to the visitor; their next message starts a new one.
+    return q('SELECT * FROM conversations WHERE project_id = ? AND visitor_token = ? AND deleted_at IS NULL', [$projectId, $token])->fetch() ?: null;
 }
 
 /** Returns [name|null, email|null]; rejects a malformed email. */
@@ -121,23 +140,40 @@ function visitor_details(array $in): array
     return [$name !== '' ? $name : null, $email !== '' ? $email : null];
 }
 
-function load_messages(int $convId, int $afterId, array $settings): array
+/**
+ * Returns [messages, has_more_older].
+ *  after_id > 0  → messages newer than it (polling)
+ *  before_id > 0 → one older page (history)
+ *  neither       → the latest page
+ */
+function load_messages(int $convId, int $afterId, int $beforeId, array $settings): array
 {
-    $sql = 'SELECT m.id, m.sender, m.body, m.created_at, u.name AS agent_name
+    $sql = 'SELECT m.id, m.sender, m.body, m.client_id, m.created_at, u.name AS agent_name
             FROM messages m LEFT JOIN users u ON u.id = m.user_id
-            WHERE m.conversation_id = ? AND m.id > ?';
-    if ($afterId === 0) {
-        $rows = array_reverse(q($sql . ' ORDER BY m.id DESC LIMIT 200', [$convId, 0])->fetchAll());
+            WHERE m.conversation_id = ?';
+    $more = false;
+    if ($afterId > 0) {
+        $rows = q($sql . ' AND m.id > ? ORDER BY m.id ASC LIMIT 200', [$convId, $afterId])->fetchAll();
     } else {
-        $rows = q($sql . ' ORDER BY m.id ASC LIMIT 200', [$convId, $afterId])->fetchAll();
+        $rows = $beforeId > 0
+            ? q($sql . ' AND m.id < ? ORDER BY m.id DESC LIMIT ' . (PAGE + 1), [$convId, $beforeId])->fetchAll()
+            : q($sql . ' ORDER BY m.id DESC LIMIT ' . (PAGE + 1), [$convId])->fetchAll();
+        $more = count($rows) > PAGE;
+        $rows = array_reverse(array_slice($rows, 0, PAGE));
     }
-    return array_map(fn($r) => [
+    return [array_map(fn($r) => [
         'id'         => (int)$r['id'],
         'sender'     => $r['sender'],
         'name'       => $r['sender'] === 'agent' ? visible_agent_name($settings, $r['agent_name']) : null,
         'body'       => $r['body'],
+        'client_id'  => $r['sender'] === 'visitor' ? $r['client_id'] : null,
         'created_at' => iso($r['created_at']),
-    ], $rows);
+    ], $rows), $more];
+}
+
+function visitor_message_out(array $m): array
+{
+    return ['id' => (int)$m['id'], 'sender' => 'visitor', 'name' => null, 'body' => $m['body'], 'client_id' => $m['client_id'], 'created_at' => iso($m['created_at'])];
 }
 
 function action_send(array $project, array $settings): never
@@ -158,8 +194,27 @@ function action_send(array $project, array $settings): never
     $ip = client_ip();
     $ua = mb_substr((string)($_SERVER['HTTP_USER_AGENT'] ?? ''), 0, 255) ?: null;
     $online = project_online($pid);
+    $clientId = (string)($in['client_id'] ?? '');
+    if ($clientId !== '' && !preg_match('/^[A-Za-z0-9_-]{8,40}$/', $clientId)) {
+        json_err('invalid_client_id', 422);
+    }
+    $clientId = $clientId !== '' ? $clientId : null;
 
     $conv = find_conversation($pid, (string)($in['token'] ?? ''));
+
+    // Idempotency: a retry of a message the server already stored returns the stored copy.
+    if ($clientId !== null) {
+        $dup = $conv
+            ? q("SELECT m.*, ? AS visitor_token FROM messages m WHERE m.conversation_id = ? AND m.client_id = ? AND m.sender = 'visitor'",
+                [$conv['visitor_token'], $conv['id'], $clientId])->fetch()
+            // First message retried before the visitor received its token: same project, same IP, same random id.
+            : q("SELECT m.*, c.visitor_token FROM messages m JOIN conversations c ON c.id = m.conversation_id
+                 WHERE m.client_id = ? AND m.sender = 'visitor' AND c.project_id = ? AND c.ip_address <=> ? AND c.deleted_at IS NULL LIMIT 1",
+                [$clientId, $pid, $ip])->fetch();
+        if ($dup) {
+            json_ok(['token' => $dup['visitor_token'], 'online' => $online, 'duplicate' => true, 'message' => visitor_message_out($dup)]);
+        }
+    }
     $pdo = db();
     $pdo->beginTransaction();
     try {
@@ -204,21 +259,26 @@ function action_send(array $project, array $settings): never
                 [$name, $email, $pageUrl, $ip, $ua, $convId]);
         }
 
-        q("INSERT INTO messages (conversation_id, sender, body, created_at) VALUES (?, 'visitor', ?, UTC_TIMESTAMP())", [$convId, $body]);
+        q("INSERT INTO messages (conversation_id, sender, body, client_id, created_at) VALUES (?, 'visitor', ?, ?, UTC_TIMESTAMP())", [$convId, $body, $clientId]);
         $msgId = (int)$pdo->lastInsertId();
-        q('UPDATE conversations SET unread_for_agent = LEAST(unread_for_agent + 1, 65000), last_message_at = UTC_TIMESTAMP() WHERE id = ?', [$convId]);
+        q('UPDATE conversations SET unread_for_agent = LEAST(unread_for_agent + 1, 65000), last_message_at = UTC_TIMESTAMP(),
+                updated_at = UTC_TIMESTAMP(), last_visitor_message_id = ? WHERE id = ?', [$msgId, $convId]);
         $pdo->commit();
     } catch (Throwable $ex) {
         if ($pdo->inTransaction()) {
             $pdo->rollBack();
         }
+        // Two identical retries racing each other: the unique key stopped the second one.
+        if ($clientId !== null && $ex instanceof PDOException && ($ex->errorInfo[1] ?? 0) === 1062) {
+            $dup = q("SELECT m.*, c.visitor_token FROM messages m JOIN conversations c ON c.id = m.conversation_id
+                      WHERE m.client_id = ? AND c.project_id = ? AND m.sender = 'visitor' LIMIT 1", [$clientId, $pid])->fetch();
+            if ($dup) {
+                json_ok(['token' => $dup['visitor_token'], 'online' => $online, 'duplicate' => true, 'message' => visitor_message_out($dup)]);
+            }
+        }
         throw $ex;
     }
 
-    $created = q('SELECT created_at FROM messages WHERE id = ?', [$msgId])->fetchColumn();
-    json_ok([
-        'token'   => $token,
-        'online'  => $online,
-        'message' => ['id' => $msgId, 'sender' => 'visitor', 'name' => null, 'body' => $body, 'created_at' => iso($created)],
-    ]);
+    $m = q('SELECT * FROM messages WHERE id = ?', [$msgId])->fetch();
+    json_ok(['token' => $token, 'online' => $online, 'message' => visitor_message_out($m)]);
 }

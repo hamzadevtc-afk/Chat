@@ -262,12 +262,19 @@ function widget_fields(): array
         'agent_name_mode'  => ['group' => 'Branding', 'label' => 'Agent name shown to visitors', 'default' => 'agent'] + $sel(['agent' => "Agent's own display name", 'brand' => 'One shared name (below)', 'none' => 'No name']),
         'brand_agent_name' => ['group' => 'Branding', 'label' => 'Shared agent name', 'type' => 'text', 'max' => 60, 'default' => 'Support team'],
 
+        // ---- Greeting (bubble next to the closed launcher)
+        'greeting_enabled'   => ['group' => 'Greeting', 'label' => 'Show a greeting next to the chat button', 'default' => 'on'] + $sel(['on' => 'On', 'off' => 'Off']),
+        'greeting_text'      => ['group' => 'Greeting', 'label' => 'Greeting text', 'type' => 'textarea', 'max' => 200, 'default' => "Hi there! 👋 We're here to help. Our support team is available 24/7."],
+        'greeting_delay'     => ['group' => 'Greeting', 'label' => 'Delay before showing (seconds)', 'type' => 'int', 'min' => 0, 'max' => 120, 'default' => 4],
+        'greeting_frequency' => ['group' => 'Greeting', 'label' => 'How often', 'default' => 'day'] + $sel(['session' => 'Once per browser session', 'day' => 'At most once a day', 'week' => 'At most once a week']),
+        'greeting_mobile'    => ['group' => 'Greeting', 'label' => 'Show on phones', 'default' => 'on'] + $sel(['on' => 'Yes', 'off' => 'No (desktop and tablet only)']),
+
         // ---- Behaviour
         'ask_details'      => ['group' => 'Behaviour', 'label' => 'Ask visitor details', 'default' => 'optional', 'col' => true] + $sel(['off' => 'Off', 'optional' => 'Optional (after first message)', 'required' => 'Required (before first message)']),
         'sound'            => ['group' => 'Behaviour', 'label' => 'Play a sound for agent replies', 'default' => 'on'] + $sel(['on' => 'On', 'off' => 'Off']),
 
         // ---- Advanced
-        'custom_css'       => ['group' => 'Advanced', 'label' => 'Custom CSS', 'type' => 'css', 'max' => 8000, 'default' => '', 'help' => 'Injected inside the widget\'s Shadow DOM only, so it cannot affect the website. Classes: .launcher .panel .hd .msg .msg.v .msg.a .ft'],
+        'custom_css'       => ['group' => 'Advanced', 'label' => 'Custom CSS', 'type' => 'css', 'max' => 8000, 'default' => '', 'help' => 'Injected inside the widget\'s Shadow DOM only, so it cannot affect the website. Classes: .launcher .panel .hd .msg .msg.v .msg.a .ft .gr (greeting)'],
     ];
 }
 

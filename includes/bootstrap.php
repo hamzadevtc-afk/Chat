@@ -5,7 +5,7 @@
 declare(strict_types=1);
 
 define('APP_ROOT', dirname(__DIR__));
-define('APP_VERSION', '1.0.0');
+define('APP_VERSION', '2.0.0');
 
 ini_set('display_errors', '0');
 ini_set('log_errors', '1');
@@ -16,7 +16,9 @@ ini_set('error_log', APP_ROOT . '/logs/php-error.log');
 date_default_timezone_set('UTC');
 mb_internal_encoding('UTF-8');
 
-$cfgFile = APP_ROOT . '/config.php';
+// LC_CONFIG lets the automated tests point at a throwaway database (see tests/README.md).
+$cfgFile = getenv('LC_CONFIG') ?: APP_ROOT . '/config.php';
+define('CONFIG_FILE', $cfgFile);
 if (is_file($cfgFile)) {
     $GLOBALS['CONFIG'] = require $cfgFile;
 } elseif (defined('LC_INSTALLER')) {
@@ -32,3 +34,10 @@ if (!empty($GLOBALS['CONFIG']['debug'])) {
 
 require __DIR__ . '/db.php';
 require __DIR__ . '/helpers.php';
+require __DIR__ . '/migrate.php';
+require __DIR__ . '/chat.php';
+
+// Upgrade the database automatically after new files are uploaded.
+if (!empty($GLOBALS['CONFIG']['db_name']) && !defined('LC_INSTALLER')) {
+    ensure_schema();
+}

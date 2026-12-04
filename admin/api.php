@@ -1,24 +1,33 @@
 <?php
 /**
- * Dashboard API (spec section 9). JSON only, logged-in session required,
- * X-CSRF-Token header on every POST, project access checked on every call.
+ * Dashboard API. JSON only, logged-in session required, CSRF token on every
+ * POST (X-CSRF-Token header, or a `_csrf` field for navigator.sendBeacon),
+ * project access checked on every call. Documented in docs/API.md.
  */
 declare(strict_types=1);
 require __DIR__ . '/../includes/bootstrap.php';
 require __DIR__ . '/../includes/auth.php';
 
+header('Cache-Control: no-store');
 $u = require_login_api();
 $action = (string)($_GET['action'] ?? '');
 $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
 
+const PAGE_MESSAGES = 50;
+
 $routes = [
-    'heartbeat'           => 'POST',
-    'conversations'       => 'GET',
-    'messages'            => 'GET',
-    'reply'               => 'POST',
-    'set_status'          => 'POST',
-    'set_away'            => 'POST',
-    'delete_conversation' => 'POST',
+    'heartbeat'            => 'POST',
+    'conversations'        => 'GET',
+    'messages'             => 'GET',
+    'reply'                => 'POST',
+    'set_status'           => 'POST',
+    'assign'               => 'POST',
+    'set_away'             => 'POST',
+    'set_prefs'            => 'POST',
+    'leave'                => 'POST',
+    'delete_conversation'  => 'POST',
+    'restore_conversation' => 'POST',
+    'purge_conversation'   => 'POST',
 ];
 if (!isset($routes[$action])) {
     json_err('unknown_action', 400);
@@ -26,18 +35,24 @@ if (!isset($routes[$action])) {
 if ($routes[$action] !== $method) {
     json_err('method_not_allowed', 405);
 }
-if ($method === 'POST' && !csrf_valid($_SERVER['HTTP_X_CSRF_TOKEN'] ?? null)) {
+if ($method === 'POST' && !csrf_valid($_SERVER['HTTP_X_CSRF_TOKEN'] ?? ($_POST['_csrf'] ?? null))) {
     json_err('bad_csrf', 403);
 }
 session_write_close(); // don't block parallel requests
 
-/** Load a conversation the user may access, or stop with 404. */
-function conversation_for(array $u, int $cid): array
+/**
+ * Load a conversation the user may access, or stop with 404 (same answer for
+ * "missing" and "forbidden"). Deleted conversations only when $allowDeleted.
+ */
+function conversation_for(array $u, int $cid, bool $allowDeleted = false, bool $lock = false): array
 {
-    $c = q('SELECT c.*, p.name AS project_name, p.brand_color, p.theme_json, p.header_title, p.welcome_message, p.away_message, p.ask_details, p.position
-            FROM conversations c JOIN projects p ON p.id = c.project_id WHERE c.id = ?', [$cid])->fetch();
+    $c = q('SELECT c.*, p.name AS project_name, p.brand_color
+            FROM conversations c JOIN projects p ON p.id = c.project_id WHERE c.id = ?' . ($lock ? ' FOR UPDATE' : ''), [$cid])->fetch();
     if (!$c || !can_access_project($u, (int)$c['project_id'])) {
-        json_err('not_found', 404); // same answer for "missing" and "forbidden"
+        json_err('not_found', 404);
+    }
+    if ($c['deleted_at'] !== null && !$allowDeleted) {
+        json_err('deleted', 409);
     }
     return $c;
 }
@@ -47,10 +62,63 @@ function agent_message_out(array $m): array
     return [
         'id'         => (int)$m['id'],
         'sender'     => $m['sender'],
+        'user_id'    => isset($m['user_id']) && $m['user_id'] !== null ? (int)$m['user_id'] : null,
         'name'       => $m['agent_name'] ?? null,
         'body'       => $m['body'],
+        'client_id'  => $m['client_id'] ?? null,
         'created_at' => iso($m['created_at']),
     ];
+}
+
+function user_name(?int $id): ?string
+{
+    if (!$id) {
+        return null;
+    }
+    $n = q('SELECT name FROM users WHERE id = ?', [$id])->fetchColumn();
+    return $n === false ? null : $n;
+}
+
+function conversation_out(array $c, array $u): array
+{
+    return [
+        'id'               => (int)$c['id'],
+        'project_id'       => (int)$c['project_id'],
+        'project_name'     => $c['project_name'],
+        'brand_color'      => $c['brand_color'],
+        'visitor_name'     => $c['visitor_name'],
+        'visitor_email'    => $c['visitor_email'],
+        'page_url'         => $c['page_url'],
+        'referrer'         => $c['referrer'],
+        'ip_address'       => $c['ip_address'],
+        'user_agent'       => $c['user_agent'],
+        'status'           => $c['status'],
+        'assigned_user_id' => $c['assigned_user_id'] !== null ? (int)$c['assigned_user_id'] : null,
+        'assigned_to'      => user_name($c['assigned_user_id'] !== null ? (int)$c['assigned_user_id'] : null),
+        'visitor_read_id'  => (int)$c['visitor_read_id'],
+        'deleted_at'       => iso($c['deleted_at']),
+        'deleted_by'       => user_name($c['deleted_by'] !== null ? (int)$c['deleted_by'] : null),
+        'created_at'       => iso($c['created_at']),
+        'team'             => array_map(fn($r) => ['id' => (int)$r['id'], 'name' => $r['name']], project_team((int)$c['project_id'])),
+        'can_delete'       => is_admin($u),
+    ];
+}
+
+/** Run $fn in a transaction; always rolls back on error. */
+function tx(callable $fn)
+{
+    $pdo = db();
+    $pdo->beginTransaction();
+    try {
+        $r = $fn();
+        $pdo->commit();
+        return $r;
+    } catch (Throwable $ex) {
+        if ($pdo->inTransaction()) {
+            $pdo->rollBack();
+        }
+        throw $ex;
+    }
 }
 
 try {
@@ -58,26 +126,79 @@ try {
     $in = $method === 'POST' ? $_POST : $_GET;
 
     switch ($action) {
+        /* ------------------------------------------------------------------
+         * heartbeat: presence + everything the badges and alerts need.
+         *   viewing  conversation id open in this tab (0 = none)
+         *   typing   1 while the agent is typing a reply
+         *   since    highest visitor message id this device already alerted on
+         *            (omit on first call: only the baseline is returned)
+         * ---------------------------------------------------------------- */
         case 'heartbeat':
             q('UPDATE users SET last_seen_at = UTC_TIMESTAMP() WHERE id = ?', [$u['id']]);
+            prune_stale_viewers();
+            // `viewing` = the conversation open in this tab. Presence is per conversation:
+            // another tab (or a page without a conversation) never makes the agent "leave".
+            // Leaving is explicit (action=leave) or by timeout (prune_stale_viewers).
+            $reportsViewing = array_key_exists('viewing', $in);
+            $viewing = (int)($in['viewing'] ?? 0);
+            if ($viewing > 0) {
+                $vc = q('SELECT project_id, deleted_at FROM conversations WHERE id = ?', [$viewing])->fetch();
+                if (!$vc || $vc['deleted_at'] !== null || !can_access_project($u, (int)$vc['project_id'])) {
+                    $viewing = 0;
+                }
+            }
+            if ($reportsViewing && $viewing > 0) {
+                touch_viewer($viewing, $u, ($in['typing'] ?? '0') === '1');
+            }
+            purge_expired_trash();
+
             $per = [];
             $totalMsgs = 0;
+            $latest = 0;
+            $alerts = [];
             if ($pids) {
-                $rows = q('SELECT project_id, SUM(unread_for_agent > 0) AS convs, SUM(unread_for_agent) AS msgs
-                           FROM conversations WHERE project_id IN (' . in_placeholders($pids) . ') AND unread_for_agent > 0
-                           GROUP BY project_id', $pids)->fetchAll();
-                foreach ($rows as $r) {
+                $ph = in_placeholders($pids);
+                foreach (q("SELECT project_id, SUM(unread_for_agent > 0) AS convs, SUM(unread_for_agent) AS msgs
+                            FROM conversations WHERE project_id IN ($ph) AND unread_for_agent > 0 AND deleted_at IS NULL
+                            GROUP BY project_id", $pids)->fetchAll() as $r) {
                     $per[(int)$r['project_id']] = (int)$r['convs'];
                     $totalMsgs += (int)$r['msgs'];
                 }
+                $latest = (int)q("SELECT COALESCE(MAX(last_visitor_message_id), 0) FROM conversations
+                                  WHERE project_id IN ($ph) AND deleted_at IS NULL", $pids)->fetchColumn();
+                $since = $in['since'] ?? '';
+                if ($since !== '' && ctype_digit((string)$since) && $latest > (int)$since) {
+                    $rows = q("SELECT c.id, c.project_id, c.visitor_name, c.assigned_user_id, c.last_visitor_message_id, p.name AS project_name,
+                                      (SELECT m.body FROM messages m WHERE m.id = c.last_visitor_message_id) AS body
+                               FROM conversations c JOIN projects p ON p.id = c.project_id
+                               WHERE c.project_id IN ($ph) AND c.deleted_at IS NULL AND c.last_visitor_message_id > ?
+                               ORDER BY c.last_visitor_message_id DESC LIMIT 5", [...$pids, (int)$since])->fetchAll();
+                    foreach ($rows as $r) {
+                        $alerts[] = [
+                            'conversation_id' => (int)$r['id'],
+                            'message_id'      => (int)$r['last_visitor_message_id'],
+                            'project_id'      => (int)$r['project_id'],
+                            'project_name'    => $r['project_name'],
+                            'visitor_name'    => $r['visitor_name'],
+                            'assigned_user_id'=> $r['assigned_user_id'] !== null ? (int)$r['assigned_user_id'] : null,
+                            'preview'         => mb_substr((string)$r['body'], 0, 140),
+                        ];
+                    }
+                }
             }
             json_ok([
-                'projects'     => (object)$per,
-                'unread_chats' => array_sum($per),
-                'unread_msgs'  => $totalMsgs,
-                'is_away'      => (bool)$u['is_away'],
+                'projects'         => (object)$per,
+                'unread_chats'     => array_sum($per),
+                'unread_msgs'      => $totalMsgs,
+                'latest_visitor_id'=> $latest,
+                'alerts'           => $alerts,
+                'viewers'          => $viewing ? (viewers_for([$viewing], (int)$u['id'])[$viewing] ?? []) : [],
+                'is_away'          => (bool)$u['is_away'],
+                'prefs'            => user_prefs($u),
+                'user'             => ['id' => (int)$u['id'], 'name' => $u['name'], 'role' => $u['role']],
             ]);
 
+        /* ------------------------------------------------------------------ */
         case 'conversations':
             $pid = (int)($in['project_id'] ?? 0);
             if ($pid && !can_access_project($u, $pid)) {
@@ -89,10 +210,20 @@ try {
             }
             $where = ['c.project_id IN (' . in_placeholders($scope) . ')'];
             $params = $scope;
-            $status = (string)($in['status'] ?? 'open');
-            if (in_array($status, ['open', 'closed'], true)) {
-                $where[] = 'c.status = ?';
-                $params[] = $status;
+            $filter = (string)($in['status'] ?? 'open');
+            if ($filter === 'trash') {
+                $where[] = 'c.deleted_at IS NOT NULL';
+            } else {
+                $where[] = 'c.deleted_at IS NULL';
+                if (in_array($filter, ['open', 'closed'], true)) {
+                    $where[] = 'c.status = ?';
+                    $params[] = $filter;
+                } elseif ($filter === 'mine') {
+                    $where[] = "c.status = 'open' AND c.assigned_user_id = ?";
+                    $params[] = $u['id'];
+                } elseif ($filter === 'unassigned') {
+                    $where[] = "c.status = 'open' AND c.assigned_user_id IS NULL";
+                }
             }
             $search = trim((string)($in['q'] ?? ''));
             if ($search !== '') {
@@ -100,111 +231,284 @@ try {
                 $where[] = '(c.visitor_name LIKE ? OR c.visitor_email LIKE ? OR c.id = ?)';
                 array_push($params, $like, $like, ctype_digit(ltrim($search, '#')) ? (int)ltrim($search, '#') : 0);
             }
-            $page = max(1, (int)($in['page'] ?? 1));
-            $per = 30;
-            $offset = ($page - 1) * $per;
+            // One request returns everything the client has scrolled to (no N-page refetch).
+            $limit = max(1, min(300, (int)($in['limit'] ?? 30)));
+            $order = $filter === 'trash' ? 'c.deleted_at DESC, c.id DESC' : 'c.last_message_at DESC, c.id DESC';
             $rows = q('SELECT c.id, c.project_id, c.visitor_name, c.visitor_email, c.status, c.unread_for_agent, c.last_message_at,
+                              c.assigned_user_id, c.deleted_at, c.deleted_by, ua.name AS assigned_to, ud.name AS deleted_by_name,
                               p.name AS project_name, p.brand_color,
-                              (SELECT m.body FROM messages m WHERE m.conversation_id = c.id ORDER BY m.id DESC LIMIT 1) AS preview,
-                              (SELECT m.sender FROM messages m WHERE m.conversation_id = c.id ORDER BY m.id DESC LIMIT 1) AS preview_sender
-                       FROM conversations c JOIN projects p ON p.id = c.project_id
-                       WHERE ' . implode(' AND ', $where) . '
-                       ORDER BY c.last_message_at DESC, c.id DESC
-                       LIMIT ' . ($per + 1) . ' OFFSET ' . $offset, $params)->fetchAll();
-            $more = count($rows) > $per;
-            $rows = array_slice($rows, 0, $per);
+                              lm.body AS preview, lm.sender AS preview_sender
+                       FROM conversations c
+                       JOIN projects p ON p.id = c.project_id
+                       LEFT JOIN users ua ON ua.id = c.assigned_user_id
+                       LEFT JOIN users ud ON ud.id = c.deleted_by
+                       LEFT JOIN messages lm ON lm.id = (SELECT MAX(m.id) FROM messages m WHERE m.conversation_id = c.id)
+                       WHERE ' . implode(' AND ', $where) . "
+                       ORDER BY $order
+                       LIMIT " . ($limit + 1), $params)->fetchAll();
+            $more = count($rows) > $limit;
+            $rows = array_slice($rows, 0, $limit);
+            $viewers = viewers_for(array_map(fn($r) => (int)$r['id'], $rows), (int)$u['id']);
             json_ok([
                 'has_more' => $more,
                 'conversations' => array_map(fn($r) => [
-                    'id'             => (int)$r['id'],
-                    'project_id'     => (int)$r['project_id'],
-                    'project_name'   => $r['project_name'],
-                    'brand_color'    => $r['brand_color'],
-                    'visitor_name'   => $r['visitor_name'],
-                    'visitor_email'  => $r['visitor_email'],
-                    'status'         => $r['status'],
-                    'unread'         => (int)$r['unread_for_agent'],
-                    'preview'        => mb_substr((string)$r['preview'], 0, 140),
-                    'preview_sender' => $r['preview_sender'],
-                    'last_message_at'=> iso($r['last_message_at']),
+                    'id'              => (int)$r['id'],
+                    'project_id'      => (int)$r['project_id'],
+                    'project_name'    => $r['project_name'],
+                    'brand_color'     => $r['brand_color'],
+                    'visitor_name'    => $r['visitor_name'],
+                    'visitor_email'   => $r['visitor_email'],
+                    'status'          => $r['status'],
+                    'unread'          => (int)$r['unread_for_agent'],
+                    'preview'         => mb_substr((string)$r['preview'], 0, 140),
+                    'preview_sender'  => $r['preview_sender'],
+                    'last_message_at' => iso($r['last_message_at']),
+                    'assigned_user_id'=> $r['assigned_user_id'] !== null ? (int)$r['assigned_user_id'] : null,
+                    'assigned_to'     => $r['assigned_to'],
+                    'deleted_at'      => iso($r['deleted_at']),
+                    'deleted_by'      => $r['deleted_by_name'],
+                    'viewers'         => $viewers[(int)$r['id']] ?? [],
                 ], $rows),
             ]);
 
+        /* ------------------------------------------------------------------
+         * messages: thread + activity log.
+         *   (none)                latest PAGE_MESSAGES messages + their events
+         *   after_id, after_event new messages / events since the last poll
+         *   before_id             one older page (lazy history)
+         * ---------------------------------------------------------------- */
         case 'messages':
-            $c = conversation_for($u, (int)($in['conversation_id'] ?? 0));
+            $c = conversation_for($u, (int)($in['conversation_id'] ?? 0), true);
+            $cid = (int)$c['id'];
             $after = max(0, (int)($in['after_id'] ?? 0));
-            $sql = 'SELECT m.id, m.sender, m.body, m.created_at, us.name AS agent_name
-                    FROM messages m LEFT JOIN users us ON us.id = m.user_id
-                    WHERE m.conversation_id = ? AND m.id > ?';
-            $msgs = $after === 0
-                ? array_reverse(q($sql . ' ORDER BY m.id DESC LIMIT 500', [$c['id'], 0])->fetchAll())
-                : q($sql . ' ORDER BY m.id ASC LIMIT 500', [$c['id'], $after])->fetchAll();
-            if ((int)$c['unread_for_agent'] > 0) {
-                q('UPDATE conversations SET unread_for_agent = 0 WHERE id = ?', [$c['id']]);
+            $afterEvent = max(0, (int)($in['after_event'] ?? 0));
+            $before = max(0, (int)($in['before_id'] ?? 0));
+            $sql = 'SELECT m.id, m.sender, m.user_id, m.body, m.client_id, m.created_at, us.name AS agent_name
+                    FROM messages m LEFT JOIN users us ON us.id = m.user_id WHERE m.conversation_id = ?';
+            $hasMoreBefore = false;
+            $events = [];
+            if ($after > 0 || $afterEvent > 0) {
+                $msgs = q($sql . ' AND m.id > ? ORDER BY m.id ASC LIMIT 500', [$cid, $after])->fetchAll();
+                $events = q('SELECT * FROM conversation_events WHERE conversation_id = ? AND id > ? ORDER BY id ASC LIMIT 500', [$cid, $afterEvent])->fetchAll();
+            } else {
+                $msgs = $before > 0
+                    ? q($sql . ' AND m.id < ? ORDER BY m.id DESC LIMIT ' . (PAGE_MESSAGES + 1), [$cid, $before])->fetchAll()
+                    : q($sql . ' ORDER BY m.id DESC LIMIT ' . (PAGE_MESSAGES + 1), [$cid])->fetchAll();
+                $hasMoreBefore = count($msgs) > PAGE_MESSAGES;
+                $msgs = array_reverse(array_slice($msgs, 0, PAGE_MESSAGES));
+                // Events in the same time window as this page of messages.
+                $evSql = 'SELECT * FROM conversation_events WHERE conversation_id = ?';
+                $evParams = [$cid];
+                if ($hasMoreBefore && $msgs) {
+                    $evSql .= ' AND created_at >= ?';
+                    $evParams[] = $msgs[0]['created_at'];
+                }
+                if ($before > 0) {
+                    $evSql .= ' AND created_at < (SELECT created_at FROM messages WHERE id = ?)';
+                    $evParams[] = $before;
+                }
+                $events = q($evSql . ' ORDER BY id DESC LIMIT 500', $evParams)->fetchAll();
+                $events = array_reverse($events);
             }
-            $assigned = $c['assigned_user_id'] ? q('SELECT name FROM users WHERE id = ?', [$c['assigned_user_id']])->fetchColumn() : null;
+            // Mark read (agents share one inbox, as before).
+            if ($c['deleted_at'] === null) {
+                $maxId = (int)q('SELECT COALESCE(MAX(id), 0) FROM messages WHERE conversation_id = ?', [$cid])->fetchColumn();
+                if ((int)$c['unread_for_agent'] > 0 || (int)$c['agent_read_id'] < $maxId) {
+                    q('UPDATE conversations SET unread_for_agent = 0, agent_read_id = GREATEST(agent_read_id, ?) WHERE id = ?', [$maxId, $cid]);
+                }
+            }
             json_ok([
-                'conversation' => [
-                    'id'            => (int)$c['id'],
-                    'project_id'    => (int)$c['project_id'],
-                    'project_name'  => $c['project_name'],
-                    'brand_color'   => $c['brand_color'],
-                    'visitor_name'  => $c['visitor_name'],
-                    'visitor_email' => $c['visitor_email'],
-                    'page_url'      => $c['page_url'],
-                    'referrer'      => $c['referrer'],
-                    'ip_address'    => $c['ip_address'],
-                    'user_agent'    => $c['user_agent'],
-                    'status'        => $c['status'],
-                    'assigned_to'   => $assigned ?: null,
-                    'created_at'    => iso($c['created_at']),
-                ],
-                'messages' => array_map('agent_message_out', $msgs),
+                'conversation'    => conversation_out($c, $u),
+                'messages'        => array_map('agent_message_out', $msgs),
+                'events'          => array_map('event_out', $events),
+                'has_more_before' => $hasMoreBefore,
+                'viewers'         => viewers_for([$cid], (int)$u['id'])[$cid] ?? [],
             ]);
 
+        /* ------------------------------------------------------------------
+         * reply: idempotent (client_id), refuses to post over a reply another
+         * agent sent since `last_seen_id` unless force=1.
+         * ---------------------------------------------------------------- */
         case 'reply':
-            $c = conversation_for($u, (int)($in['conversation_id'] ?? 0));
+            $cid = (int)($in['conversation_id'] ?? 0);
             $body = clean_text($in['body'] ?? '');
+            $clientId = (string)($in['client_id'] ?? '');
+            if ($clientId !== '' && !preg_match('/^[A-Za-z0-9_-]{8,40}$/', $clientId)) {
+                json_err('invalid_client_id', 422);
+            }
             if ($body === '') {
                 json_err('empty_message', 422);
             }
             if (mb_strlen($body) > 2000) {
                 json_err('too_long', 422);
             }
-            q("INSERT INTO messages (conversation_id, sender, user_id, body, created_at) VALUES (?, 'agent', ?, ?, UTC_TIMESTAMP())",
-                [$c['id'], $u['id'], $body]);
-            $mid = (int)db()->lastInsertId();
-            q("UPDATE conversations SET unread_for_visitor = LEAST(unread_for_visitor + 1, 65000), last_message_at = UTC_TIMESTAMP(),
-                    status = 'open', assigned_user_id = COALESCE(assigned_user_id, ?) WHERE id = ?", [$u['id'], $c['id']]);
-            q('UPDATE users SET last_seen_at = UTC_TIMESTAMP() WHERE id = ?', [$u['id']]);
-            $m = q('SELECT m.*, ? AS agent_name FROM messages m WHERE m.id = ?', [$u['name'], $mid])->fetch();
-            json_ok(['message' => agent_message_out($m)]);
+            $lastSeen = (int)($in['last_seen_id'] ?? 0);
+            $force = ($in['force'] ?? '0') === '1';
 
+            $result = tx(function () use ($u, $cid, $body, $clientId, $lastSeen, $force) {
+                $c = conversation_for($u, $cid, false, true); // row lock serialises concurrent replies
+                if ($clientId !== '') {
+                    $dup = q('SELECT m.*, us.name AS agent_name FROM messages m LEFT JOIN users us ON us.id = m.user_id
+                              WHERE m.conversation_id = ? AND m.client_id = ?', [$cid, $clientId])->fetch();
+                    if ($dup) {
+                        return ['message' => agent_message_out($dup), 'duplicate' => true];
+                    }
+                }
+                if (!$force && $lastSeen > 0) {
+                    $others = q("SELECT DISTINCT us.name FROM messages m JOIN users us ON us.id = m.user_id
+                                 WHERE m.conversation_id = ? AND m.id > ? AND m.sender = 'agent' AND m.user_id <> ?", [$cid, $lastSeen, $u['id']])
+                        ->fetchAll(PDO::FETCH_COLUMN);
+                    if ($others) {
+                        return ['conflict' => $others];
+                    }
+                }
+                $firstReply = !q("SELECT 1 FROM messages WHERE conversation_id = ? AND sender = 'agent' AND user_id = ? LIMIT 1", [$cid, $u['id']])->fetchColumn();
+                q("INSERT INTO messages (conversation_id, sender, user_id, body, client_id, created_at) VALUES (?, 'agent', ?, ?, ?, UTC_TIMESTAMP())",
+                    [$cid, $u['id'], $body, $clientId !== '' ? $clientId : null]);
+                $mid = (int)db()->lastInsertId();
+                q("UPDATE conversations SET unread_for_visitor = LEAST(unread_for_visitor + 1, 65000), last_message_at = UTC_TIMESTAMP(),
+                        updated_at = UTC_TIMESTAMP(), status = 'open', assigned_user_id = COALESCE(assigned_user_id, ?),
+                        agent_read_id = GREATEST(agent_read_id, ?), unread_for_agent = 0 WHERE id = ?", [$u['id'], $mid, $cid]);
+                if ($c['status'] === 'closed') {
+                    log_event($cid, $u, 'reopened');
+                }
+                if ($c['assigned_user_id'] === null) {
+                    log_event($cid, $u, 'assigned', $u['name']);
+                }
+                if ($firstReply) {
+                    log_event($cid, $u, 'replied');
+                }
+                q('UPDATE conversation_viewers SET typing_at = NULL WHERE conversation_id = ? AND user_id = ?', [$cid, $u['id']]);
+                $m = q('SELECT m.*, ? AS agent_name FROM messages m WHERE m.id = ?', [$u['name'], $mid])->fetch();
+                return ['message' => agent_message_out($m), 'duplicate' => false];
+            });
+            q('UPDATE users SET last_seen_at = UTC_TIMESTAMP() WHERE id = ?', [$u['id']]);
+            if (isset($result['conflict'])) {
+                json_out(['ok' => false, 'error' => 'conflict', 'replied_by' => $result['conflict']], 409);
+            }
+            json_ok($result);
+
+        /* ------------------------------------------------------------------ */
         case 'set_status':
-            $c = conversation_for($u, (int)($in['conversation_id'] ?? 0));
             $status = (string)($in['status'] ?? '');
             if (!in_array($status, ['open', 'closed'], true)) {
                 json_err('invalid_status', 422);
             }
-            if ($status !== $c['status']) {
-                q('UPDATE conversations SET status = ? WHERE id = ?', [$status, $c['id']]);
-                $text = ($status === 'closed' ? 'Chat closed by ' : 'Chat reopened by ') . $u['name'];
-                q("INSERT INTO messages (conversation_id, sender, user_id, body, created_at) VALUES (?, 'system', ?, ?, UTC_TIMESTAMP())",
-                    [$c['id'], $u['id'], $text]);
-            }
+            tx(function () use ($u, $in, $status) {
+                $c = conversation_for($u, (int)($in['conversation_id'] ?? 0), false, true);
+                if ($status !== $c['status']) {
+                    q('UPDATE conversations SET status = ?, updated_at = UTC_TIMESTAMP() WHERE id = ?', [$status, $c['id']]);
+                    log_event((int)$c['id'], $u, $status === 'closed' ? 'closed' : 'reopened');
+                }
+            });
             json_ok(['status' => $status]);
 
+        /* ------------------------------------------------------------------
+         * assign: user_id = 0 unassigns. Agents may only take an unassigned
+         * chat or release their own; admins may assign anyone on the project.
+         * `expect` = the assignee the client saw, to refuse a stale change.
+         * ---------------------------------------------------------------- */
+        case 'assign':
+            $target = (int)($in['user_id'] ?? 0);
+            $expect = isset($in['expect']) && $in['expect'] !== '' ? (int)$in['expect'] : null;
+            $res = tx(function () use ($u, $in, $target, $expect) {
+                $c = conversation_for($u, (int)($in['conversation_id'] ?? 0), false, true);
+                $current = $c['assigned_user_id'] !== null ? (int)$c['assigned_user_id'] : 0;
+                if ($expect !== null && $expect !== $current) {
+                    return ['error' => 'conflict', 'assigned_to' => user_name($current ?: null)];
+                }
+                if ($target === $current) {
+                    return ['ok' => true];
+                }
+                if (!is_admin($u)) {
+                    $allowed = ($target === (int)$u['id'] && $current === 0) || ($target === 0 && $current === (int)$u['id']);
+                    if (!$allowed) {
+                        return ['error' => 'forbidden'];
+                    }
+                }
+                $name = null;
+                if ($target) {
+                    $team = array_column(project_team((int)$c['project_id']), 'name', 'id');
+                    if (!isset($team[$target])) {
+                        return ['error' => 'invalid_user'];
+                    }
+                    $name = $team[$target];
+                }
+                q('UPDATE conversations SET assigned_user_id = ?, updated_at = UTC_TIMESTAMP() WHERE id = ?', [$target ?: null, $c['id']]);
+                log_event((int)$c['id'], $u, $target ? 'assigned' : 'unassigned', $target ? $name : user_name($current));
+                return ['ok' => true];
+            });
+            if (isset($res['error'])) {
+                $code = ['conflict' => 409, 'forbidden' => 403, 'invalid_user' => 422][$res['error']];
+                json_out(['ok' => false] + $res, $code);
+            }
+            json_ok();
+
+        /* ------------------------------------------------------------------ */
         case 'set_away':
             $away = (int)(($in['away'] ?? '0') === '1');
             q('UPDATE users SET is_away = ?, last_seen_at = UTC_TIMESTAMP() WHERE id = ?', [$away, $u['id']]);
             json_ok(['is_away' => (bool)$away]);
 
+        case 'set_prefs':
+            $prefs = sanitize_prefs($in, user_prefs($u));
+            q('UPDATE users SET prefs_json = ? WHERE id = ?', [json_encode($prefs), $u['id']]);
+            json_ok(['prefs' => $prefs]);
+
+        case 'leave':
+            $cid = (int)($in['conversation_id'] ?? 0);
+            if ($cid > 0) {
+                leave_conversation($cid, $u);
+            }
+            json_ok();
+
+        /* ------------------------------------------------------------------
+         * Soft delete / restore / permanent purge (admins only).
+         * ---------------------------------------------------------------- */
         case 'delete_conversation':
             if (!is_admin($u)) {
                 json_err('forbidden', 403);
             }
-            $c = conversation_for($u, (int)($in['conversation_id'] ?? 0));
-            q('DELETE FROM conversations WHERE id = ?', [$c['id']]);
+            tx(function () use ($u, $in) {
+                $c = conversation_for($u, (int)($in['conversation_id'] ?? 0), true, true);
+                if ($c['deleted_at'] === null) {
+                    q('UPDATE conversations SET deleted_at = UTC_TIMESTAMP(), deleted_by = ?, updated_at = UTC_TIMESTAMP() WHERE id = ?', [$u['id'], $c['id']]);
+                    log_event((int)$c['id'], $u, 'deleted');
+                    audit($u, 'delete', 'conversation:' . $c['id'], $c['visitor_name'] ?? $c['visitor_email'] ?? null);
+                }
+            });
+            json_ok(['retention_days' => trash_retention_days()]);
+
+        case 'restore_conversation':
+            if (!is_admin($u)) {
+                json_err('forbidden', 403);
+            }
+            tx(function () use ($u, $in) {
+                $c = conversation_for($u, (int)($in['conversation_id'] ?? 0), true, true);
+                if ($c['deleted_at'] !== null) {
+                    q('UPDATE conversations SET deleted_at = NULL, deleted_by = NULL, updated_at = UTC_TIMESTAMP() WHERE id = ?', [$c['id']]);
+                    log_event((int)$c['id'], $u, 'restored');
+                    audit($u, 'restore', 'conversation:' . $c['id']);
+                }
+            });
+            json_ok();
+
+        case 'purge_conversation':
+            if (!is_admin($u)) {
+                json_err('forbidden', 403);
+            }
+            if ((string)($in['confirm'] ?? '') !== 'DELETE') {
+                json_err('confirmation_required', 422);
+            }
+            tx(function () use ($u, $in) {
+                $c = conversation_for($u, (int)($in['conversation_id'] ?? 0), true, true);
+                if ($c['deleted_at'] === null) {
+                    json_err('not_in_trash', 409); // must be soft-deleted first
+                }
+                $n = (int)q('SELECT COUNT(*) FROM messages WHERE conversation_id = ?', [$c['id']])->fetchColumn();
+                audit($u, 'purge', 'conversation:' . $c['id'], ($c['visitor_name'] ?? 'Visitor') . ", $n messages, project " . $c['project_name']);
+                q('DELETE FROM conversations WHERE id = ?', [$c['id']]);
+            });
             json_ok();
     }
 } catch (Throwable $ex) {

@@ -2,3 +2,5 @@ config.php
 logs/*.log
 .DS_Store
 node_modules/
+tests/.tmp/
+tests/artifacts/

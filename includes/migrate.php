@@ -1,0 +1,166 @@
+<?php
+/**
+ * Versioned, idempotent schema migrations.
+ *
+ * Existing installs upgrade themselves automatically on the first request
+ * after new files are uploaded (see bootstrap.php). Each step checks what is
+ * already there, so re-running is harmless.
+ */
+declare(strict_types=1);
+
+const SCHEMA_VERSION = 2;
+
+/**
+ * Called on every request: one primary-key lookup. (No file cache: a cached
+ * flag goes stale when a database is restored from an old backup.)
+ */
+function ensure_schema(): void
+{
+    try {
+        $v = db()->query("SELECT value FROM settings WHERE name = 'schema_version'")->fetchColumn();
+        if ($v !== false && (int)$v >= SCHEMA_VERSION) {
+            return;
+        }
+    } catch (Throwable $e) {
+        // settings table missing: not installed yet, or a very old install — migrate() decides.
+    }
+    try {
+        migrate();
+    } catch (Throwable $e) {
+        error_log('migrate: ' . $e->getMessage());
+        // Keep serving; the next request will retry.
+    }
+}
+
+function column_exists(string $table, string $column): bool
+{
+    return (bool)q('SELECT 1 FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME = ?',
+        [$table, $column])->fetchColumn();
+}
+
+function index_exists(string $table, string $index): bool
+{
+    return (bool)q('SELECT 1 FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND INDEX_NAME = ?',
+        [$table, $index])->fetchColumn();
+}
+
+function table_exists(string $table): bool
+{
+    return (bool)q('SELECT 1 FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?', [$table])->fetchColumn();
+}
+
+function current_schema_version(): int
+{
+    if (!table_exists('settings')) {
+        return 0;
+    }
+    $v = q("SELECT value FROM settings WHERE name = 'schema_version'")->fetchColumn();
+    return $v === false ? 1 : (int)$v;
+}
+
+function migrate(): void
+{
+    if (!table_exists('users')) {
+        return; // not installed yet
+    }
+    $pdo = db();
+    $got = (int)$pdo->query("SELECT GET_LOCK('lc_migrate', 15)")->fetchColumn();
+    if (!$got) {
+        return;
+    }
+    try {
+        $v = current_schema_version();
+        if ($v < 2) {
+            migrate_v2();
+            q("INSERT INTO settings (name, value) VALUES ('schema_version', '2') ON DUPLICATE KEY UPDATE value = '2'");
+        }
+    } finally {
+        $pdo->query("SELECT RELEASE_LOCK('lc_migrate')");
+    }
+}
+
+/**
+ * v2: soft delete, activity log, presence, read receipts, idempotent sends,
+ * per-user notification preferences.
+ */
+function migrate_v2(): void
+{
+    $add = function (string $table, string $col, string $ddl) {
+        if (!column_exists($table, $col)) {
+            db()->exec("ALTER TABLE `$table` ADD COLUMN $ddl");
+        }
+    };
+    $idx = function (string $table, string $name, string $ddl) {
+        if (!index_exists($table, $name)) {
+            db()->exec("ALTER TABLE `$table` ADD $ddl");
+        }
+    };
+
+    // conversations
+    $add('conversations', 'deleted_at', 'deleted_at DATETIME NULL');
+    $add('conversations', 'deleted_by', 'deleted_by INT UNSIGNED NULL');
+    $add('conversations', 'updated_at', 'updated_at DATETIME NULL');
+    $add('conversations', 'last_visitor_message_id', 'last_visitor_message_id BIGINT UNSIGNED NOT NULL DEFAULT 0');
+    $add('conversations', 'agent_read_id', 'agent_read_id BIGINT UNSIGNED NOT NULL DEFAULT 0');
+    $add('conversations', 'visitor_read_id', 'visitor_read_id BIGINT UNSIGNED NOT NULL DEFAULT 0');
+    $idx('conversations', 'idx_active', 'KEY idx_active (project_id, deleted_at, last_message_at)');
+    $idx('conversations', 'idx_deleted', 'KEY idx_deleted (deleted_at)');
+
+    // messages: idempotency key for retries
+    $add('messages', 'client_id', 'client_id VARCHAR(40) NULL');
+    $idx('messages', 'uq_client', 'UNIQUE KEY uq_client (conversation_id, client_id)');
+
+    // users: notification preferences (shared across devices)
+    $add('users', 'prefs_json', 'prefs_json TEXT NULL');
+
+    // login throttling per IP (password spraying)
+    $idx('login_attempts', 'idx_ip', 'KEY idx_ip (ip_address, created_at)');
+
+    db()->exec("CREATE TABLE IF NOT EXISTS conversation_events (
+        id              BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+        conversation_id INT UNSIGNED NOT NULL,
+        user_id         INT UNSIGNED NULL,
+        actor_name      VARCHAR(100) NULL,
+        type            VARCHAR(32) NOT NULL,
+        detail          VARCHAR(255) NULL,
+        created_at      DATETIME NOT NULL,
+        KEY idx_conv (conversation_id, id),
+        FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
+
+    db()->exec("CREATE TABLE IF NOT EXISTS conversation_viewers (
+        conversation_id INT UNSIGNED NOT NULL,
+        user_id         INT UNSIGNED NOT NULL,
+        joined_at       DATETIME NOT NULL,
+        last_seen_at    DATETIME NOT NULL,
+        typing_at       DATETIME NULL,
+        PRIMARY KEY (conversation_id, user_id),
+        KEY idx_seen (last_seen_at),
+        FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE,
+        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
+
+    // Lets a retried first message find the conversation it already created.
+    $idx('messages', 'idx_client', 'KEY idx_client (client_id)');
+
+    // Who deleted / restored / purged what. Kept even after a purge.
+    db()->exec("CREATE TABLE IF NOT EXISTS audit_log (
+        id          BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+        user_id     INT UNSIGNED NULL,
+        actor_name  VARCHAR(100) NULL,
+        action      VARCHAR(40) NOT NULL,
+        target      VARCHAR(60) NOT NULL,
+        detail      VARCHAR(500) NULL,
+        created_at  DATETIME NOT NULL,
+        KEY idx_created (created_at)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
+
+    // Backfill from existing data
+    db()->exec("UPDATE conversations c SET
+        updated_at = COALESCE(updated_at, last_message_at),
+        last_visitor_message_id = COALESCE((SELECT MAX(m.id) FROM messages m WHERE m.conversation_id = c.id AND m.sender = 'visitor'), 0)");
+    db()->exec("UPDATE conversations c SET agent_read_id = COALESCE((SELECT MAX(m.id) FROM messages m WHERE m.conversation_id = c.id), 0)
+                WHERE unread_for_agent = 0 AND agent_read_id = 0");
+    db()->exec("UPDATE conversations c SET visitor_read_id = COALESCE((SELECT MAX(m.id) FROM messages m WHERE m.conversation_id = c.id), 0)
+                WHERE unread_for_visitor = 0 AND visitor_read_id = 0");
+}

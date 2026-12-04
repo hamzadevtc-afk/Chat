@@ -106,7 +106,7 @@ layout_start('Team', 'users', $u);
           <td class="right nowrap">
             <a class="btn ghost sm" href="users.php?edit=<?= (int)$row['id'] ?>">Edit</a>
             <?php if ((int)$row['id'] !== (int)$u['id']): ?>
-            <form method="post" class="inline" data-confirm="Remove <?= e($row['name']) ?>? Their past replies stay in the chats.">
+            <form method="post" class="inline" data-danger data-confirm-ok="Remove" data-confirm="Remove <?= e($row['name']) ?>? Their past replies stay in the chats.">
               <?= csrf_field() ?><input type="hidden" name="do" value="delete"><input type="hidden" name="id" value="<?= (int)$row['id'] ?>">
               <button class="btn ghost sm danger-text">Remove</button>
             </form>

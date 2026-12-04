@@ -1,0 +1,297 @@
+// Browser end-to-end tests (Playwright + Chromium). Run: node --test tests/e2e.test.mjs
+import { test, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import { mkdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { createRequire } from 'node:module';
+import { freshInstall, sql, one, sleep, ROOT } from './lib.mjs';
+
+const require = createRequire(import.meta.url);
+const { chromium } = require('playwright');
+const ART = join(ROOT, 'tests', 'artifacts');
+mkdirSync(ART, { recursive: true });
+
+let E, browser, site, SITE;
+const consoleErrors = [];
+const SITE_PORT = 8099;
+
+function watch(page, label) {
+  page.on('console', m => { if (m.type() === 'error') consoleErrors.push(`${label}: ${m.text()}`); });
+  page.on('pageerror', e => consoleErrors.push(`${label}: PAGEERROR ${e.message}`));
+}
+/** Counts every synthesised tone (oscillator start) so sound alerts can be asserted. */
+const SOUND_PROBE = () => {
+  window.__tones = 0;
+  const C = window.AudioContext || window.webkitAudioContext;
+  if (!C) return;
+  const orig = C.prototype.createOscillator;
+  C.prototype.createOscillator = function () { const o = orig.call(this); const s = o.start.bind(o); o.start = (...a) => { window.__tones++; return s(...a); }; return o; };
+};
+
+async function agentContext(email, opts = {}) {
+  const ctx = await browser.newContext({ viewport: { width: 1366, height: 860 }, ...opts });
+  await ctx.addInitScript(SOUND_PROBE);
+  const p = await ctx.newPage();
+  watch(p, email);
+  await p.goto(E.server.url + '/admin/login.php');
+  await p.fill('input[name=email]', email);
+  await p.fill('input[name=password]', email.startsWith('admin') ? 'adminpass123' : 'agentpass123');
+  await Promise.all([p.waitForURL(/index\.php/), p.click('button.btn.primary')]);
+  return { ctx, page: p };
+}
+async function visitorPage(opts = {}) {
+  const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 }, ...opts });
+  const p = await ctx.newPage();
+  watch(p, 'visitor');
+  await p.goto(SITE);
+  await p.waitForSelector('lc-chat-widget', { state: 'attached' });
+  return { ctx, page: p, w: (sel, o) => p.locator('lc-chat-widget').locator(sel, o) };
+}
+const convOf = msg => +one(E.cfg, `SELECT conversation_id c FROM messages WHERE body='${msg}' ORDER BY id DESC LIMIT 1`).c;
+
+before(async () => {
+  E = await freshInstall({ name: 'e2e', db: 'lc_t_e2e', port: 8098 });
+  site = createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'text/html' });
+    res.end(`<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><title>Host site</title></head>
+      <body style="margin:0;font-family:sans-serif"><h1 style="padding:20px">A customer website</h1><p style="padding:0 20px">Lorem ipsum.</p>
+      <script src="${E.server.url}/widget.js?v=test" data-key="${E.keys.Alpha}" async></script></body></html>`);
+  }).listen(SITE_PORT);
+  SITE = `http://127.0.0.1:${SITE_PORT}/`;
+  // Autoplay allowed so the sound probe can observe alerts in headless Chromium.
+  browser = await chromium.launch({ args: ['--autoplay-policy=no-user-gesture-required'] });
+});
+after(async () => {
+  await browser?.close();
+  site?.close();
+  E.server.stop();
+});
+
+test('greeting bubble: delayed, dismissible, not repeated, opens the chat', async () => {
+  const v = await visitorPage();
+  const gr = v.w('.gr');
+  await gr.waitFor({ state: 'visible', timeout: 4000 });
+  assert.match(await gr.innerText(), /Hi there! 👋 We're here to help\. Our support team is available 24\/7\./);
+  await v.page.screenshot({ path: join(ART, 'widget-greeting.png') });
+  await v.w('.gr .x').click();
+  await gr.waitFor({ state: 'hidden' });
+  await v.page.reload();
+  await v.page.waitForSelector('lc-chat-widget', { state: 'attached' });
+  await sleep(2000);
+  assert.equal(await gr.isVisible(), false, 'dismissed greeting stays hidden (once per day)');
+  await v.ctx.close();
+
+  const v2 = await visitorPage();
+  await v2.w('.gr').waitFor({ state: 'visible', timeout: 4000 });
+  await v2.w('.gr').click();
+  await v2.w('.panel.show').waitFor();
+  await v2.w('.gr').waitFor({ state: 'hidden', timeout: 1000 }); // fades out in 200 ms
+  await v2.ctx.close();
+});
+
+test('multi-agent real-time: alerts once per agent (not per tab), presence, typing, Seen, reply', async () => {
+  const sam = await agentContext('sam@example.test');
+  const samTab2 = await sam.ctx.newPage(); watch(samTab2, 'sam-tab2');
+  await sam.page.goto(E.server.url + '/admin/inbox.php');
+  await samTab2.goto(E.server.url + '/admin/index.php');
+  const kim = await agentContext('kim@example.test');
+  await kim.page.goto(E.server.url + '/admin/inbox.php');
+  const olly = await agentContext('olly@example.test'); // no access to Alpha
+  await olly.page.goto(E.server.url + '/admin/inbox.php');
+  await sleep(6000); // first heartbeats set each device's baseline
+
+  const v = await visitorPage();
+  await v.w('.launcher').click();
+  await v.w('textarea').fill('Hello, I need help with my invoice');
+  await v.w('textarea').press('Enter');
+  await v.w('.msg.v .tm', { hasText: 'Sent' }).first().waitFor();
+  assert.match(await v.w('.msg.v .tm').last().innerText(), /Sent/);
+  const cid = convOf('Hello, I need help with my invoice');
+
+  // Both agents get the new chat without reloading
+  await sam.page.locator(`.conv-item[data-id="${cid}"]`).waitFor({ timeout: 12000 });
+  await kim.page.locator(`.conv-item[data-id="${cid}"]`).waitFor({ timeout: 12000 });
+  // In-app toast: exactly one of Sam's two tabs shows it (it lives 6 s).
+  await Promise.any([sam.page.locator('.toast').first().waitFor({ timeout: 12000 }), samTab2.locator('.toast').first().waitFor({ timeout: 12000 })]);
+  await sleep(1500);
+  const toasts = await sam.page.locator('.toast').count() + await samTab2.locator('.toast').count();
+  assert.equal(toasts, 1, 'one in-app toast for Sam, not one per tab');
+  await sleep(5000);
+  const samTones = (await sam.page.evaluate(() => window.__tones)) + (await samTab2.evaluate(() => window.__tones));
+  const kimTones = await kim.page.evaluate(() => window.__tones);
+  const ollyTones = await olly.page.evaluate(() => window.__tones);
+  assert.equal(samTones, 3, 'one chime (3 notes) for Sam across both tabs');
+  assert.equal(kimTones, 3, 'one chime for Kim');
+  assert.equal(ollyTones, 0, 'no alert for an agent without access');
+  assert.match(await sam.page.locator('[data-badge-total]').innerText(), /^[1-9]/);
+
+  // Sam opens it → visitor sees "Seen"; Kim sees Sam's presence + activity
+  await sam.page.locator(`.conv-item[data-id="${cid}"]`).click();
+  await sam.page.locator('.tm.visitor').first().waitFor();
+  await v.w('.msg.v .tm', { hasText: 'Seen' }).first().waitFor({ timeout: 8000 });
+  await kim.page.locator(`.conv-item[data-id="${cid}"]`).click();
+  await kim.page.locator('.presence', { hasText: 'Sam Agent' }).waitFor({ timeout: 8000 });
+  await kim.page.locator('.ev', { hasText: 'Sam Agent' }).first().waitFor();
+  await sam.page.locator('.presence', { hasText: 'Kim Agent' }).waitFor({ timeout: 8000 });
+
+  // Sam types → visitor sees typing dots, Kim sees "typing a reply"
+  await sam.page.locator('.reply textarea').pressSequentially('Sure, ');
+  await v.w('.ty').waitFor({ state: 'visible', timeout: 8000 });
+  await kim.page.locator('.presence', { hasText: 'typing' }).waitFor({ timeout: 8000 });
+  await sam.page.locator('.reply textarea').pressSequentially('what is the invoice number?');
+  await sam.page.locator('.reply textarea').press('Enter');
+  await v.w('.msg.a', { hasText: 'what is the invoice number?' }).waitFor({ timeout: 8000 });
+  await kim.page.locator('.tm.agent', { hasText: 'what is the invoice number?' }).waitFor({ timeout: 8000 });
+  await sam.page.locator('.tm.agent .meta .seen').first().waitFor({ timeout: 8000 }); // visitor has the panel open
+  await sam.page.screenshot({ path: join(ART, 'dashboard-conversation.png') });
+  await kim.page.screenshot({ path: join(ART, 'dashboard-presence.png') });
+  await v.page.screenshot({ path: join(ART, 'widget-conversation.png') });
+  assert.equal(+one(E.cfg, `SELECT COUNT(*) n FROM messages WHERE conversation_id=${cid} AND sender='agent'`).n, 1);
+
+  // Sam's own reply did not trigger an alert, and nothing was double-delivered
+  await sleep(5500);
+  assert.equal(await sam.page.evaluate(() => window.__tones) + await samTab2.evaluate(() => window.__tones), 3);
+
+  for (const c of [sam.ctx, kim.ctx, olly.ctx, v.ctx]) await c.close();
+});
+
+test('visitor offline: message is kept, retried automatically, stored once', async () => {
+  const v = await visitorPage();
+  await v.w('.launcher').click();
+  await v.w('textarea').fill('first, online');
+  await v.w('textarea').press('Enter');
+  await v.w('.msg.v .tm', { hasText: 'Sent' }).waitFor();
+  await v.ctx.setOffline(true);
+  await v.w('textarea').fill('typed while offline');
+  await v.w('textarea').press('Enter');
+  await v.w('.msg.v.f').waitFor({ timeout: 20000 });
+  assert.match(await v.w('.msg.v.f .tm').innerText(), /retry/i);
+  await v.w('.off').waitFor({ state: 'visible', timeout: 10000 });
+  await v.page.screenshot({ path: join(ART, 'widget-offline.png') });
+  await v.ctx.setOffline(false);
+  await v.page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await v.w('.msg.v .tm', { hasText: /Sent|Seen/ }).nth(1).waitFor({ timeout: 15000 });
+  assert.equal(await v.w('.msg.v.f').count(), 0);
+  assert.equal(+one(E.cfg, "SELECT COUNT(*) n FROM messages WHERE body='typed while offline'").n, 1);
+  // reload: history comes back from the server, not from localStorage
+  await v.page.reload();
+  await v.w('.launcher').click();
+  await v.w('.msg.v', { hasText: 'typed while offline' }).waitFor();
+  await v.ctx.close();
+});
+
+test('delete → confirmation dialog → Trash → Undo; purge needs typed confirmation', async () => {
+  const v = await visitorPage();
+  await v.w('.launcher').click();
+  await v.w('textarea').fill('please do not lose this');
+  await v.w('textarea').press('Enter');
+  await v.w('.msg.v .tm', { hasText: 'Sent' }).waitFor();
+  const cid = convOf('please do not lose this');
+  const a = await agentContext('admin@example.test');
+  await a.page.goto(E.server.url + '/admin/inbox.php?c=' + cid);
+  await a.page.locator('.tm.visitor', { hasText: 'please do not lose this' }).waitFor();
+  await a.page.locator('button[aria-label="Delete conversation"]').click();
+  await a.page.locator('dialog[open]').waitFor();
+  await a.page.screenshot({ path: join(ART, 'dashboard-delete-dialog.png') });
+  await a.page.locator('dialog[open] [data-modal-cancel]').click();          // cancel does nothing
+  assert.equal(one(E.cfg, `SELECT deleted_at FROM conversations WHERE id=${cid}`).deleted_at, null);
+  await a.page.locator('button[aria-label="Delete conversation"]').click();
+  await a.page.locator('dialog[open] [data-modal-ok]').click();
+  await a.page.locator('.toast', { hasText: 'moved to Trash' }).waitFor();
+  assert.notEqual(one(E.cfg, `SELECT deleted_at FROM conversations WHERE id=${cid}`).deleted_at, null);
+  await a.page.locator('.toast button', { hasText: 'Undo' }).click();
+  await a.page.locator('.toast', { hasText: 'restored' }).waitFor();
+  assert.equal(one(E.cfg, `SELECT deleted_at FROM conversations WHERE id=${cid}`).deleted_at, null);
+  await a.page.locator('.ev', { hasText: 'restored the conversation' }).waitFor({ timeout: 8000 });
+
+  // Purge from Trash
+  await a.page.locator('button[aria-label="Delete conversation"]').click();
+  await a.page.locator('dialog[open] [data-modal-ok]').click();
+  await a.page.locator('[data-status="trash"]').click();
+  await a.page.locator(`.conv-item[data-id="${cid}"]`).click();
+  await a.page.locator('.banner.danger').waitFor();
+  await a.page.locator('button', { hasText: 'Delete forever' }).click();
+  const ok = a.page.locator('dialog[open] [data-modal-ok]');
+  assert.equal(await ok.isDisabled(), true, 'disabled until DELETE is typed');
+  await a.page.locator('dialog[open] [data-modal-input]').fill('DELETE');
+  await ok.click();
+  await a.page.locator('.toast', { hasText: 'permanently deleted' }).waitFor();
+  assert.equal(sql(E.cfg, `SELECT id FROM conversations WHERE id=${cid}`).length, 0);
+  assert.deepEqual(sql(E.cfg, `SELECT action FROM audit_log WHERE target='conversation:${cid}' ORDER BY id`).map(r => r.action), ['delete', 'restore', 'delete', 'purge']);
+  await a.ctx.close(); await v.ctx.close();
+});
+
+const VIEWPORTS = [
+  ['phone-320', 320, 568, true], ['phone-375', 375, 667, true], ['phone-414', 414, 896, true],
+  ['tablet-768', 768, 1024, true], ['laptop-1280', 1280, 800, false], ['desktop-1920', 1920, 1080, false],
+];
+test('responsive matrix: widget + dashboard fit every screen with no horizontal scroll', async () => {
+  for (const [name, w, h, touch] of VIEWPORTS) {
+    // Widget on the host site
+    const v = await visitorPage({ viewport: { width: w, height: h }, hasTouch: touch, isMobile: touch && w < 600 });
+    await v.w('.gr').waitFor({ state: 'visible', timeout: 4000 });
+    const fits = async (sel) => {
+      const b = await v.w(sel).boundingBox();
+      return b && b.x >= 0 && b.y >= 0 && b.x + b.width <= w + 0.5 && b.y + b.height <= h + 0.5;
+    };
+    assert.ok(await fits('.launcher'), `${name}: launcher inside viewport`);
+    assert.ok(await fits('.gr'), `${name}: greeting inside viewport`);
+    await v.page.screenshot({ path: join(ART, `widget-${name}-closed.png`) });
+    await v.w('.launcher').click();
+    await v.w('.panel.show').waitFor();
+    await sleep(300);
+    assert.ok(await fits('.panel'), `${name}: panel inside viewport`);
+    if (w <= 480) {
+      const b = await v.w('.panel').boundingBox();
+      assert.ok(b.width >= w - 1 && b.height >= h - 1, `${name}: full-screen on phones`);
+      assert.ok(await fits('.hd .x'), `${name}: close button reachable`);
+    }
+    const tb = await v.w('.send').boundingBox();
+    if (touch) assert.ok(tb.width >= 44 && tb.height >= 44, `${name}: send button is a 44px touch target`);
+    assert.ok(await v.page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `${name}: host page not widened`);
+    await v.page.screenshot({ path: join(ART, `widget-${name}-open.png`) });
+    await v.ctx.close();
+
+    // Dashboard inbox
+    const a = await agentContext('admin@example.test', { viewport: { width: w, height: h }, hasTouch: touch });
+    await a.page.goto(E.server.url + '/admin/inbox.php');
+    await a.page.locator('.conv-item').first().waitFor();
+    const noScroll = () => a.page.evaluate(() => document.documentElement.scrollWidth <= innerWidth);
+    assert.ok(await noScroll(), `${name}: inbox list has no horizontal scroll`);
+    await a.page.locator('.conv-item').first().click();
+    await a.page.locator('.reply textarea').waitFor();
+    await sleep(300);
+    assert.ok(await noScroll(), `${name}: conversation has no horizontal scroll`);
+    const rb = await a.page.locator('.reply textarea').boundingBox();
+    assert.ok(rb.y + rb.height <= h + 0.5 && rb.width > 120, `${name}: reply box visible`);
+    await a.page.screenshot({ path: join(ART, `dashboard-${name}.png`) });
+    // Log out is reachable on every size
+    if (w <= 860) {
+      await a.page.locator('[data-toggle-sidebar]').click();
+      await a.page.locator('.side-logout').waitFor({ state: 'visible' });
+    } else {
+      await a.page.locator('[data-user-toggle]').click();
+      await a.page.locator('.user-pop button', { hasText: 'Log out' }).waitFor({ state: 'visible' });
+    }
+    await a.ctx.close();
+  }
+});
+
+test('project page live preview shows the greeting settings; no console errors anywhere', async () => {
+  const a = await agentContext('admin@example.test');
+  await a.page.goto(E.server.url + `/admin/project.php?id=${E.pj.Alpha}`);
+  await a.page.locator('#f_greeting_text').waitFor();
+  const frame = a.page.frameLocator('#previewFrame');
+  await frame.locator('lc-chat-widget').locator('.panel.show').waitFor({ timeout: 8000 });
+  await a.page.locator('#f_header_title').fill('Live preview works');
+  await frame.locator('lc-chat-widget').locator('.tt', { hasText: 'Live preview works' }).waitFor();
+  for (const p of ['index.php', 'users.php', 'settings.php', 'account.php']) {
+    await a.page.goto(E.server.url + '/admin/' + p);
+    await a.page.waitForLoadState('networkidle');
+  }
+  await a.ctx.close();
+  // The offline test makes the browser log its own failed requests; those are expected.
+  assert.deepEqual(consoleErrors.filter(e => !/ERR_INTERNET_DISCONNECTED/.test(e)), []);
+  assert.deepEqual(E.server.errors, []);
+});

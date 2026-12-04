@@ -7,9 +7,9 @@ require __DIR__ . '/../includes/layout.php';
 $u = require_login();
 $ids = user_project_ids($u);
 $projects = $ids ? q('SELECT p.*,
-        (SELECT COUNT(*) FROM conversations c WHERE c.project_id = p.id AND c.status = \'open\') AS open_count,
-        (SELECT COUNT(*) FROM conversations c WHERE c.project_id = p.id AND c.unread_for_agent > 0) AS unread_count,
-        (SELECT MAX(c.last_message_at) FROM conversations c WHERE c.project_id = p.id) AS last_activity
+        (SELECT COUNT(*) FROM conversations c WHERE c.project_id = p.id AND c.status = \'open\' AND c.deleted_at IS NULL) AS open_count,
+        (SELECT COUNT(*) FROM conversations c WHERE c.project_id = p.id AND c.unread_for_agent > 0 AND c.deleted_at IS NULL) AS unread_count,
+        (SELECT MAX(c.last_message_at) FROM conversations c WHERE c.project_id = p.id AND c.deleted_at IS NULL) AS last_activity
     FROM projects p WHERE p.id IN (' . in_placeholders($ids) . ') ORDER BY p.name', $ids)->fetchAll() : [];
 
 layout_start('Projects', 'home', $u);

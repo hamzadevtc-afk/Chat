@@ -38,7 +38,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             flash('Type the project name exactly to delete it.', 'error');
             redirect('project.php?id=' . $id . '#danger');
         }
+        $n = (int)q('SELECT COUNT(*) FROM conversations WHERE project_id = ?', [$id])->fetchColumn();
         q('DELETE FROM projects WHERE id = ?', [$id]);
+        audit($u, 'delete_project', 'project:' . $id, $project['name'] . ", $n conversations");
         flash('Project "' . $project['name'] . '" and all its chats were deleted.');
         redirect('index.php');
     }
@@ -58,6 +60,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     if (!$errors) {
         $pdo = db();
         $pdo->beginTransaction();
+        try {
         $params = [$name, $domains, $cols['brand_color'], $cols['header_title'], $cols['welcome_message'], $cols['away_message'],
             $cols['ask_details'], $cols['position'], $themeJson];
         if ($project) {
@@ -76,6 +79,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             }
         }
         $pdo->commit();
+        } catch (Throwable $ex) {
+            $pdo->rollBack();
+            throw $ex;
+        }
         flash($project ? 'Project saved. Changes show on the website within a page load.' : 'Project created. Copy the embed code below into the website.');
         redirect('project.php?id=' . $id . ($project ? '' : '#embed'));
     }
@@ -249,7 +256,7 @@ function render_field(string $k, array $f, $val): void
         <button class="btn ghost sm"><?= (int)$project['is_active'] ? 'Disable widget' : 'Enable widget' ?></button>
         <small class="muted"><?= (int)$project['is_active'] ? 'Hides the chat on the website; history is kept.' : 'Shows the chat on the website again.' ?></small>
       </form>
-      <form method="post" class="inline-form" data-confirm="Create a new key? The current embed code will stop working until you replace it on the website.">
+      <form method="post" class="inline-form" data-danger data-confirm-ok="Regenerate key" data-confirm="Create a new key? The current embed code will stop working until you replace it on the website.">
         <?= csrf_field() ?><input type="hidden" name="do" value="regenerate">
         <button class="btn ghost sm">Regenerate key</button>
       </form>
