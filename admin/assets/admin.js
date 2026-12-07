@@ -1067,7 +1067,7 @@
       var form = el('form', 'reply', null, V.foot);
       V.input = el('textarea', '', null, form);
       V.input.rows = 2; V.input.maxLength = 2000;
-      V.input.placeholder = 'Type your reply…  (Enter to send, Shift+Enter for a new line)';
+      V.input.placeholder = COARSE ? 'Type your reply…' : 'Type your reply…  (Enter to send, Shift+Enter for a new line)';
       V.input.setAttribute('aria-label', 'Reply');
       var draftKey = 'lc_draft_' + c.id;
       V.input.value = store(draftKey) || '';
