@@ -26,7 +26,7 @@ after(() => {
 
 /* ---------------- install + schema ---------------- */
 test('installer ran migrations to the latest schema', () => {
-  assert.equal(one(E.cfg, "SELECT value FROM settings WHERE name='schema_version'").value, '6');
+  assert.equal(one(E.cfg, "SELECT value FROM settings WHERE name='schema_version'").value, '7');
   for (const t of ['conversation_events', 'conversation_viewers', 'audit_log']) {
     assert.equal(sql(E.cfg, `SHOW TABLES LIKE '${t}'`).length, 1, t);
   }
@@ -699,7 +699,7 @@ test('an existing v1 database upgrades itself on the first request, idempotently
     assert.equal(p.json.messages.length, 1, 'system line is no longer shown to the visitor');
     const ev = one(cfg, "SELECT type, actor_name FROM conversation_events WHERE conversation_id=1");
     assert.deepEqual([ev.type, ev.actor_name], ['closed', 'Old Agent']);
-    assert.equal(one(cfg, "SELECT value FROM settings WHERE name='schema_version'").value, '6');
+    assert.equal(one(cfg, "SELECT value FROM settings WHERE name='schema_version'").value, '7');
     assert.equal(+one(cfg, 'SELECT last_visitor_message_id x FROM conversations WHERE id=1').x, 1);
     // run the migration again from scratch: no errors, no duplicate indexes
     sql(cfg, "DELETE FROM settings WHERE name='schema_version'");
@@ -994,4 +994,73 @@ test('dashboard pages send a strict Content-Security-Policy with a nonce for the
   assert.match(csp, /script-src 'self' 'nonce-/);
   assert.match(csp, /object-src 'none'/);
   assert.ok(r.text.includes(`<script nonce="${nonce}">window.LC_BOOT=`));
+});
+
+/* ---------------- chat box pictures (avatar / launcher) ---------------- */
+async function upload(client, bytes, type = 'image/png', name = 'a.png') {
+  const fd = new FormData();
+  fd.append('image', new Blob([bytes], { type }), name);
+  const r = await fetch(base + '/admin/api.php?action=upload_image', {
+    method: 'POST', body: fd,
+    headers: { cookie: Object.entries(client.cookies).map(([k, v]) => `${k}=${v}`).join('; '), 'x-csrf-token': client.csrf },
+  });
+  return { status: r.status, json: await r.json() };
+}
+// 300 x 150 red PNG, made by PHP's GD.
+const PNG = execFileSync('php', ['-r', '$i=imagecreatetruecolor(300,150);imagefill($i,0,0,imagecolorallocate($i,220,20,60));imagepng($i);']);
+
+test('pictures: only admins upload, only real pictures, stored small and cached for a year', async () => {
+  assert.equal((await upload(sam, PNG)).status, 403);
+  const bad = await upload(admin, Buffer.from('<?php echo 1; ?>'), 'image/png', 'x.php');
+  assert.equal(bad.status, 422);
+  assert.equal(bad.json.error, 'not_an_image');
+  const svg = await upload(admin, Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"/>'), 'image/svg+xml', 'x.svg');
+  assert.equal(svg.json.error, 'not_an_image');
+  // No CSRF token: refused.
+  const fd = new FormData(); fd.append('image', new Blob([PNG], { type: 'image/png' }), 'a.png');
+  const noCsrf = await fetch(base + '/admin/api.php?action=upload_image', { method: 'POST', body: fd, headers: { cookie: Object.entries(admin.cookies).map(([k, v]) => `${k}=${v}`).join('; ') } });
+  assert.equal(noCsrf.status, 403);
+
+  const ok = await upload(admin, PNG);
+  assert.equal(ok.status, 200, JSON.stringify(ok.json));
+  assert.match(ok.json.url, /\/api\/image\.php\?i=[a-f0-9]{24}$/);
+  assert.equal(ok.json.width, 256);
+  assert.equal(ok.json.height, 128);
+  const img = await fetch(ok.json.url);
+  assert.equal(img.status, 200);
+  assert.match(img.headers.get('content-type'), /^image\/(webp|png)$/);
+  assert.match(img.headers.get('cache-control'), /max-age=31536000/);
+  assert.equal(img.headers.get('x-content-type-options'), 'nosniff');
+  const again = await fetch(ok.json.url, { headers: { 'if-none-match': img.headers.get('etag') } });
+  assert.equal(again.status, 304);
+  assert.equal((await fetch(base + '/api/image.php?i=../../config')).status, 404);
+  assert.equal((await fetch(base + '/api/image.php?i=' + 'a'.repeat(24))).status, 404);
+
+  // The project's chat box gets the picture, letters and colours.
+  sql(E.cfg, `UPDATE projects SET theme_json = JSON_SET(COALESCE(theme_json, '{}'), '$.logo_url', '${ok.json.url}', '$.avatar_text', 'td', '$.avatar_bg', '#112233', '$.launcher_status', 'online') WHERE id = ${E.pj.Alpha}`);
+  const cfg = (await new Visitor(base, E.keys.Alpha, ORIGIN).call('config')).json.config;
+  assert.equal(cfg.logo_url, ok.json.url);
+  assert.equal(cfg.avatar_text, 'td');
+  assert.equal(cfg.avatar_bg, '#112233');
+  assert.equal(cfg.launcher_status, 'online');
+  // A picture address that is not http(s) is dropped.
+  sql(E.cfg, `UPDATE projects SET theme_json = JSON_SET(theme_json, '$.logo_url', 'javascript:alert(1)') WHERE id = ${E.pj.Alpha}`);
+  assert.equal((await new Visitor(base, E.keys.Alpha, ORIGIN).call('config')).json.config.logo_url, '');
+
+  // Old pictures no project uses are cleaned up on the next upload; used ones stay.
+  sql(E.cfg, `UPDATE projects SET theme_json = JSON_SET(theme_json, '$.logo_url', '${ok.json.url}') WHERE id = ${E.pj.Alpha}`);
+  sql(E.cfg, "UPDATE images SET created_at = UTC_TIMESTAMP() - INTERVAL 2 DAY");
+  const before = +one(E.cfg, 'SELECT COUNT(*) AS n FROM images').n;
+  await upload(admin, PNG);
+  const after = sql(E.cfg, 'SELECT token FROM images').map(r => r.token);
+  assert.equal(after.length, 2, `had ${before}, kept ${after}`);
+  assert.ok(after.some(t => ok.json.url.endsWith(t)));
+});
+
+test('project page shows the picture upload fields', async () => {
+  const r = await admin.page(`/admin/project.php?id=${E.pj.Alpha}`);
+  assert.match(r.text, /data-upload-for="f_logo_url"/);
+  assert.match(r.text, /data-upload-for="f_launcher_image"/);
+  assert.match(r.text, /name="w\[avatar_bg\]"/);
+  assert.match(r.text, /name="w\[launcher_status\]"/);
 });

@@ -8,7 +8,7 @@
  */
 declare(strict_types=1);
 
-const SCHEMA_VERSION = 6;
+const SCHEMA_VERSION = 7;
 
 /**
  * Called on every request: one primary-key lookup. (No file cache: a cached
@@ -89,6 +89,10 @@ function migrate(): void
         if ($v < 6) {
             migrate_v6();
             q("INSERT INTO settings (name, value) VALUES ('schema_version', '6') ON DUPLICATE KEY UPDATE value = '6'");
+        }
+        if ($v < 7) {
+            migrate_v7();
+            q("INSERT INTO settings (name, value) VALUES ('schema_version', '7') ON DUPLICATE KEY UPDATE value = '7'");
         }
     } finally {
         $pdo->query("SELECT RELEASE_LOCK('lc_migrate')");
@@ -293,4 +297,23 @@ function migrate_v6(): void
     if (!column_exists('conversations', 'last_push_at')) {
         db()->exec('ALTER TABLE conversations ADD COLUMN last_push_at DATETIME NULL');
     }
+}
+
+/**
+ * v7: images uploaded for the chat box (avatar / logo, launcher picture). Kept in the database,
+ * not as files, so a redeploy never loses them and nothing uploaded can ever run as code.
+ */
+function migrate_v7(): void
+{
+    db()->exec("CREATE TABLE IF NOT EXISTS images (
+        id         INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+        token      CHAR(24) NOT NULL,
+        mime       VARCHAR(20) NOT NULL,
+        width      SMALLINT UNSIGNED NOT NULL,
+        height     SMALLINT UNSIGNED NOT NULL,
+        data       MEDIUMBLOB NOT NULL,
+        created_by INT UNSIGNED NULL,
+        created_at DATETIME NOT NULL,
+        UNIQUE KEY uq_token (token)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
 }

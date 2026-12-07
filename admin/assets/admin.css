@@ -465,3 +465,15 @@ input[role=switch]:checked::after { transform: translateX(16px); }
   .card { padding: 16px; }
   .modal-actions .btn { flex: 1; }
 }
+
+/* Picture fields on the project page (avatar / launcher image) */
+.image-field { display: flex; gap: 12px; align-items: flex-start; }
+.image-thumb { width: 56px; height: 56px; border-radius: 50%; flex: none; border: 1px dashed var(--line, #d9d5e4); background: repeating-conic-gradient(#f1eef7 0 25%, #fff 0 50%) 0 0 / 12px 12px; overflow: hidden; display: flex; align-items: center; justify-content: center; }
+.image-thumb img { width: 100%; height: 100%; object-fit: cover; }
+.image-ctl { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 6px; }
+.upload-btn { cursor: pointer; }
+.upload-btn:focus-within { outline: 2px solid var(--brand, #6A36AE); outline-offset: 2px; }
+.upload-msg { font-size: 12px; color: var(--muted, #6b6680); min-height: 0; }
+.upload-msg:empty { display: none; }
+.upload-btn { position: relative; }
+.file-input { position: absolute; width: 1px; height: 1px; opacity: 0; overflow: hidden; clip: rect(0 0 0 0); }

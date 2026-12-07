@@ -39,6 +39,7 @@ $routes = [
     'push_test'            => 'POST',
     'block'                => 'POST',
     'unblock'              => 'POST',
+    'upload_image'         => 'POST',
 ];
 if (!isset($routes[$action])) {
     json_err('unknown_action', 400);
@@ -643,6 +644,17 @@ try {
                 log_event((int)$c['id'], $u, $prev ? 'taken_over' : 'assigned', $prev ? user_name($prev) : $u['name']);
             });
             json_ok();
+
+        /* upload_image: a picture for the chat box (avatar / launcher). Admins only. File field `image`. */
+        case 'upload_image':
+            if (!is_admin($u)) {
+                json_err('forbidden', 403);
+            }
+            $res = image_store((array)($_FILES['image'] ?? []), (int)$u['id']);
+            if (isset($res['error'])) {
+                json_out(['ok' => false, 'error' => $res['error']], $res['error'] === 'too_large' ? 413 : 422);
+            }
+            json_out(['ok' => true] + $res);
 
         case 'set_away':
             $away = (int)(($in['away'] ?? '0') === '1');

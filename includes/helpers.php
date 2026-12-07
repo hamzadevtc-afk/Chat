@@ -309,12 +309,16 @@ function widget_fields(): array
         'panel_height'     => ['group' => 'Layout', 'label' => 'Panel height (px)', 'type' => 'int', 'min' => 400, 'max' => 760, 'default' => 580],
         'radius'           => ['group' => 'Layout', 'label' => 'Corner radius (px)', 'type' => 'int', 'min' => 0, 'max' => 28, 'default' => 16],
         'launcher_size'    => ['group' => 'Layout', 'label' => 'Launcher size (px)', 'type' => 'int', 'min' => 44, 'max' => 80, 'default' => 60],
-        'launcher_icon'    => ['group' => 'Layout', 'label' => 'Launcher icon', 'default' => 'chat'] + $sel(['chat' => 'Chat bubble', 'dots' => 'Bubble with dots', 'help' => 'Question mark', 'headset' => 'Headset', 'image' => 'Custom image (URL below)']),
-        'launcher_image'   => ['group' => 'Layout', 'label' => 'Launcher image URL', 'type' => 'url', 'default' => ''],
+        'launcher_icon'    => ['group' => 'Layout', 'label' => 'Launcher icon', 'default' => 'chat'] + $sel(['chat' => 'Chat bubble', 'dots' => 'Bubble with dots', 'help' => 'Question mark', 'headset' => 'Headset', 'image' => 'Custom image (below)']),
+        'launcher_image'   => ['group' => 'Layout', 'label' => 'Launcher image', 'type' => 'image', 'default' => '', 'help' => 'Upload a picture or paste its address. Used when "Launcher icon" is "Custom image".'],
+        'launcher_status'  => ['group' => 'Layout', 'label' => 'Online dot on the chat button', 'default' => 'on'] + $sel(['on' => 'Show (green when online, orange when away)', 'online' => 'Only while online', 'off' => 'Hide']),
         'z_index'          => ['group' => 'Layout', 'label' => 'z-index', 'type' => 'int', 'min' => 1, 'max' => 2147483647, 'default' => 2147483000],
 
         // ---- Branding
-        'logo_url'         => ['group' => 'Branding', 'label' => 'Header logo / avatar URL', 'type' => 'url', 'default' => ''],
+        'logo_url'         => ['group' => 'Branding', 'label' => 'Avatar / logo picture', 'type' => 'image', 'default' => '', 'help' => 'Round picture in the chat header and the greeting popup. Square pictures look best. Leave empty to show letters instead.'],
+        'avatar_text'      => ['group' => 'Branding', 'label' => 'Avatar letters', 'type' => 'text', 'max' => 3, 'default' => '', 'help' => 'Shown when there is no picture, e.g. TD. Empty = first letters of the popup name or chat title.'],
+        'avatar_bg'        => ['group' => 'Branding', 'label' => 'Avatar background', 'type' => 'color', 'optional' => true, 'default' => '', 'help' => 'Behind the letters or a transparent picture. Empty = your brand colour.'],
+        'avatar_color'     => ['group' => 'Branding', 'label' => 'Avatar letter colour', 'type' => 'color', 'optional' => true, 'default' => '', 'help' => 'Empty = text on brand colour.'],
         'font_family'      => ['group' => 'Branding', 'label' => 'Font', 'type' => 'font', 'default' => 'system', 'help' => '"system", "inherit" (use the website\'s font) or a font name such as Poppins, sans-serif.'],
         'agent_name_mode'  => ['group' => 'Branding', 'label' => 'Agent name shown to visitors', 'default' => 'agent'] + $sel(['agent' => "Agent's own display name", 'brand' => 'One shared name (below)', 'none' => 'No name']),
         'brand_agent_name' => ['group' => 'Branding', 'label' => 'Shared agent name', 'type' => 'text', 'max' => 60, 'default' => 'Support team'],
@@ -358,6 +362,7 @@ function widget_field_value(array $f, $raw)
         case 'select':
             return array_key_exists($raw, $f['options']) ? $raw : $f['default'];
         case 'url':
+        case 'image':
             $raw = trim($raw);
             return ($raw === '' || (preg_match('~^https?://~i', $raw) && filter_var($raw, FILTER_VALIDATE_URL))) ? mb_substr($raw, 0, 500) : '';
         case 'font':

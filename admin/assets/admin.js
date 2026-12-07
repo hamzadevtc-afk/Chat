@@ -883,6 +883,38 @@
   $$('[data-clear]').forEach(function (b) {
     b.onclick = function () { var t = document.getElementById(b.dataset.clear); t.value = ''; t.dispatchEvent(new Event('input', { bubbles: true })); };
   });
+  // Picture fields (project page): upload, thumbnail, remove.
+  $$('[data-image-field]').forEach(function (box) {
+    var url = $('input[type=url]', box), file = $('input[type=file]', box), thumb = $('.image-thumb', box),
+      rm = $('[data-clear]', box), msg = $('.upload-msg', box);
+    function show() {
+      var v = url.value.trim();
+      thumb.textContent = '';
+      if (/^https?:\/\//i.test(v)) { var im = document.createElement('img'); im.src = v; im.alt = ''; thumb.appendChild(im); }
+      rm.hidden = !v;
+    }
+    url.addEventListener('input', show);
+    file.addEventListener('change', function () {
+      var f = file.files && file.files[0];
+      if (!f) return;
+      if (f.size > 5 * 1024 * 1024) { msg.textContent = 'That picture is over 5 MB. Choose a smaller one.'; file.value = ''; return; }
+      msg.textContent = 'Uploading…';
+      var fd = new FormData(); fd.append('image', f);
+      fetch('api.php?action=upload_image', { method: 'POST', body: fd, credentials: 'same-origin', headers: { 'X-CSRF-Token': CSRF } })
+        .then(function (r) { return r.json().catch(function () { return { ok: false, error: r.status === 413 ? 'too_large' : 'failed' }; }); })
+        .then(function (j) {
+          file.value = '';
+          if (!j.ok) {
+            msg.textContent = j.error === 'too_large' ? 'That picture is too large. Use one under 5 MB.' : j.error === 'not_an_image' ? 'Use a PNG, JPG, WebP or GIF picture.' : 'Upload failed. Try again.';
+            return;
+          }
+          url.value = j.url;
+          url.dispatchEvent(new Event('input', { bubbles: true }));
+          msg.textContent = 'Uploaded. Save changes to use it on your website.';
+        })
+        .catch(function () { file.value = ''; msg.textContent = 'Upload failed. Check your connection and try again.'; });
+    });
+  });
   $$('[data-app-var]').forEach(function (i) {
     i.addEventListener('input', function () { if (/^#[0-9a-f]{6}$/i.test(i.value)) document.documentElement.style.setProperty(i.dataset.appVar, i.value); });
   });
@@ -916,7 +948,8 @@
       ['brand_color', 'text_on_brand', 'panel_bg', 'panel_text', 'agent_bubble_bg', 'agent_bubble_text', 'online_color', 'away_color', 'badge_color'].forEach(function (k) {
         if (!/^#[0-9a-f]{6}$/i.test(c[k])) c[k] = P.defaults[k];
       });
-      if (c.accent_color && !/^#[0-9a-f]{6}$/i.test(c.accent_color)) c.accent_color = '';
+      ['accent_color', 'avatar_bg', 'avatar_color'].forEach(function (k) { if (c[k] && !/^#[0-9a-f]{6}$/i.test(c[k])) c[k] = ''; });
+      ['logo_url', 'launcher_image'].forEach(function (k) { if (c[k] && !/^https?:\/\//i.test(c[k])) c[k] = ''; });
       c.online = previewOnline;
       return c;
     }
@@ -942,6 +975,7 @@
       i.value = v;
       var pick = $('input[type=color][data-color-for="f_' + k + '"]');
       if (pick && /^#[0-9a-f]{6}$/i.test(v)) pick.value = v;
+      if (i.type === 'url') i.dispatchEvent(new Event('input', { bubbles: true }));
     }
     var PRESETS = {
       purple: { brand_color: '#6A36AE', accent_color: '#B44FD1', text_on_brand: '#FFFFFF', panel_bg: '#FFFFFF', panel_text: '#1F1B2D', agent_bubble_bg: '#F1EEF7', agent_bubble_text: '#1F1B2D', online_color: '#7CB342' },

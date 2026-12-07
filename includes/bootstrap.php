@@ -39,6 +39,7 @@ require __DIR__ . '/chat.php';
 require __DIR__ . '/push.php';
 require __DIR__ . '/visitor.php';
 require __DIR__ . '/transfer.php';
+require __DIR__ . '/images.php';
 
 // Upgrade the database automatically after new files are uploaded.
 if (!empty($GLOBALS['CONFIG']['db_name']) && !defined('LC_INSTALLER')) {

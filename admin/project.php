@@ -140,6 +140,15 @@ function render_field(string $k, array $f, $val): void
         case 'url':
             echo '<input type="url" id="' . $idAttr . '" name="' . $name . '" value="' . e($val) . '" placeholder="https://…" data-w="' . $k . '">';
             break;
+        case 'image':
+            echo '<div class="image-field" data-image-field>'
+                . '<span class="image-thumb" aria-hidden="true">' . ($val ? '<img src="' . e($val) . '" alt="">' : '') . '</span>'
+                . '<div class="image-ctl"><div class="color-row">'
+                . '<label class="btn ghost sm upload-btn">Upload picture<input type="file" accept="image/png,image/jpeg,image/webp,image/gif" data-upload-for="' . $idAttr . '" class="file-input"></label>'
+                . '<button type="button" class="btn ghost sm" data-clear="' . $idAttr . '"' . ($val ? '' : ' hidden') . '>Remove</button></div>'
+                . '<input type="url" id="' . $idAttr . '" name="' . $name . '" value="' . e($val) . '" placeholder="…or paste a picture address (https://…)" data-w="' . $k . '">'
+                . '<small class="upload-msg" aria-live="polite"></small></div></div>';
+            break;
         default:
             echo '<input type="text" id="' . $idAttr . '" name="' . $name . '" value="' . e($val) . '" maxlength="' . ($f['max'] ?? 200) . '" data-w="' . $k . '">';
     }
