@@ -255,17 +255,29 @@
       }, function () { if (unlockBar) unlockBar.hidden = false; });
       setTimeout(function () { if (c.state !== 'running' && unlockBar) unlockBar.hidden = false; }, 300);
     }
+    var OK_KEY = 'lc_sound_ok_' + ME.id; // this browser has enabled sound before
+    function hideBar() { if (unlockBar) unlockBar.hidden = true; }
     function unlock() {
       var c = context();
-      if (c && c.state !== 'running') c.resume().then(function () { if (unlockBar) unlockBar.hidden = true; }, function () {});
-      else if (unlockBar) unlockBar.hidden = true;
+      if (!c) return hideBar();
+      if (c.state === 'running') { store(OK_KEY, 1); return hideBar(); }
+      c.resume().then(function () { if (c.state === 'running') { store(OK_KEY, 1); hideBar(); } }, function () {});
     }
-    // Browsers only allow audio after a user gesture: unlock on the first one.
-    ['pointerdown', 'keydown'].forEach(function (ev) {
-      document.addEventListener(ev, function first() { document.removeEventListener(ev, first, true); unlock(); }, true);
-    });
-    // Ask for the one click up front, so the first alert in a background tab is not silent.
-    if (PREFS.sound && unlockBar && !(navigator.userActivation && navigator.userActivation.hasBeenActive)) {
+    // Browsers block page audio after every page load until the user clicks or presses a key
+    // on the page; a site can't make that permanent. So unlock silently on the first
+    // interaction, and keep listening until it worked (some events don't count on every browser).
+    var GESTURES = ['pointerdown', 'pointerup', 'touchend', 'click', 'keydown'];
+    function onGesture() {
+      unlock();
+      var c = context();
+      if (!c || c.state === 'running') GESTURES.forEach(function (ev) { document.removeEventListener(ev, onGesture, true); });
+    }
+    GESTURES.forEach(function (ev) { document.addEventListener(ev, onGesture, true); });
+    // Coming from another page of the dashboard counts as interaction in some browsers: try now.
+    if (navigator.userActivation && navigator.userActivation.hasBeenActive) unlock();
+    // Ask up front only until sound has been enabled once in this browser. After that the bar
+    // only appears if an alert actually arrives before the first click (see play()).
+    if (PREFS.sound && unlockBar && !store(OK_KEY) && !(navigator.userActivation && navigator.userActivation.hasBeenActive)) {
       var probe = context();
       if (probe && probe.state !== 'running') unlockBar.hidden = false;
     }
