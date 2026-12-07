@@ -28,6 +28,10 @@ $routes = [
     'delete_conversation'  => 'POST',
     'restore_conversation' => 'POST',
     'purge_conversation'   => 'POST',
+    'push_key'             => 'GET',
+    'push_subscribe'       => 'POST',
+    'push_unsubscribe'     => 'POST',
+    'push_test'            => 'POST',
 ];
 if (!isset($routes[$action])) {
     json_err('unknown_action', 400);
@@ -481,6 +485,54 @@ try {
             $prefs = sanitize_prefs($in, user_prefs($u));
             q('UPDATE users SET prefs_json = ? WHERE id = ?', [json_encode($prefs), $u['id']]);
             json_ok(['prefs' => $prefs]);
+
+        /* ------------------------------------------------------------------
+         * Push notifications (phone Home Screen app, closed browsers).
+         *   push_key          the server's public key browsers subscribe with
+         *   push_subscribe    endpoint, p256dh, auth: this device wants notifications
+         *   push_unsubscribe  endpoint: this device stops (also sent on log out)
+         *   push_test         send a test notification to this device (endpoint) or all of mine
+         * ---------------------------------------------------------------- */
+        case 'push_key':
+            if (!push_supported()) {
+                json_err('push_unavailable', 501);
+            }
+            $n = (int)q('SELECT COUNT(*) FROM push_subscriptions WHERE user_id = ?', [$u['id']])->fetchColumn();
+            json_ok(['key' => vapid_keys()['public'], 'devices' => $n]);
+
+        case 'push_subscribe':
+            if (!push_supported()) {
+                json_err('push_unavailable', 501);
+            }
+            $sub = push_clean_subscription($in);
+            if (is_string($sub)) {
+                json_err($sub, 422);
+            }
+            push_save_subscription((int)$u['id'], $sub[0], $sub[1], $sub[2], (string)($_SERVER['HTTP_USER_AGENT'] ?? ''));
+            json_ok(['badge' => push_badge_count($u)]);
+
+        case 'push_unsubscribe':
+            push_delete_subscription(trim((string)($in['endpoint'] ?? '')), (int)$u['id']);
+            json_ok();
+
+        case 'push_test':
+            if (!push_supported()) {
+                json_err('push_unavailable', 501);
+            }
+            $endpoint = trim((string)($in['endpoint'] ?? ''));
+            $subs = $endpoint !== ''
+                ? q('SELECT * FROM push_subscriptions WHERE user_id = ? AND endpoint_hash = ?', [$u['id'], hash('sha256', $endpoint)])->fetchAll()
+                : q('SELECT * FROM push_subscriptions WHERE user_id = ?', [$u['id']])->fetchAll();
+            if (!$subs) {
+                json_err('no_devices', 404);
+            }
+            $r = push_send($subs, [
+                'title' => 'Notifications are on ✅',
+                'body'  => 'New visitor messages will appear like this, even when the screen is locked.',
+                'url'   => 'index.php',
+                'badge' => push_badge_count($u),
+            ]);
+            json_ok($r);
 
         case 'leave':
             $cid = (int)($in['conversation_id'] ?? 0);

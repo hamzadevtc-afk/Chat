@@ -8,7 +8,7 @@
  */
 declare(strict_types=1);
 
-const SCHEMA_VERSION = 3;
+const SCHEMA_VERSION = 4;
 
 /**
  * Called on every request: one primary-key lookup. (No file cache: a cached
@@ -77,6 +77,10 @@ function migrate(): void
         if ($v < 3) {
             migrate_v3();
             q("INSERT INTO settings (name, value) VALUES ('schema_version', '3') ON DUPLICATE KEY UPDATE value = '3'");
+        }
+        if ($v < 4) {
+            migrate_v4();
+            q("INSERT INTO settings (name, value) VALUES ('schema_version', '4') ON DUPLICATE KEY UPDATE value = '4'");
         }
     } finally {
         $pdo->query("SELECT RELEASE_LOCK('lc_migrate')");
@@ -192,4 +196,25 @@ function migrate_v3(): void
     if (!index_exists('conversations', 'idx_unread')) {
         db()->exec('ALTER TABLE conversations ADD KEY idx_unread (project_id, deleted_at, unread_for_agent)');
     }
+}
+
+/** v4: push notifications (phones and closed browsers). One row per browser / phone that turned them on. */
+function migrate_v4(): void
+{
+    db()->exec("CREATE TABLE IF NOT EXISTS push_subscriptions (
+        id            INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+        user_id       INT UNSIGNED NOT NULL,
+        endpoint_hash CHAR(64) NOT NULL,
+        endpoint      VARCHAR(1000) NOT NULL,
+        p256dh        VARCHAR(120) NOT NULL,
+        auth          VARCHAR(40) NOT NULL,
+        user_agent    VARCHAR(255) NULL,
+        fail_count    SMALLINT UNSIGNED NOT NULL DEFAULT 0,
+        created_at    DATETIME NOT NULL,
+        updated_at    DATETIME NOT NULL,
+        last_push_at  DATETIME NULL,
+        UNIQUE KEY uq_endpoint (endpoint_hash),
+        KEY idx_user (user_id),
+        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
 }

@@ -30,6 +30,10 @@ DirectoryIndex index.php index.html
     Header set Cache-Control "no-cache"
     Header set Access-Control-Allow-Origin "*"
   </FilesMatch>
+  # Dashboard service worker (push notifications): always re-check, so updates apply at once.
+  <FilesMatch "^sw\.js$">
+    Header set Cache-Control "no-cache"
+  </FilesMatch>
 </IfModule>
 
 <IfModule mod_deflate.c>

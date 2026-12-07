@@ -68,6 +68,11 @@ function require_login(): array
     start_session();
     $u = current_user();
     if (!$u) {
+        // Remember where they were going (a chat opened from a notification) for after the log in.
+        if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'GET') {
+            $_SESSION['after_login'] = basename((string)parse_url((string)($_SERVER['REQUEST_URI'] ?? ''), PHP_URL_PATH))
+                . (($qs = (string)($_SERVER['QUERY_STRING'] ?? '')) !== '' ? '?' . $qs : '');
+        }
         redirect('login.php');
     }
     return $u;

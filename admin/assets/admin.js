@@ -304,6 +304,7 @@
       sound: function (list) { if (PREFS.sound) Sound.play(PREFS.tone, PREFS.volume); },
       desktop: function (list) {
         if (!PREFS.desktop || !('Notification' in window) || Notification.permission !== 'granted') return;
+        if (Push.isOn()) return; // this device already gets a push notification from the server for it
         if (!document.hidden && document.hasFocus()) return; // the in-app toast covers a visible tab
         list.slice(0, 3).forEach(function (a) {
           try {
@@ -426,6 +427,186 @@
   if (askB) askB.onclick = askPermission;
   renderPrefs();
 
+  /* ================================================================== */
+  /*  Push notifications: lock screen and closed app.                    */
+  /*  iPhone: only in the Home Screen app (iOS 16.4+). Also Android and  */
+  /*  desktop browsers. Server side: includes/push.php.                  */
+  /* ================================================================== */
+  var Push = (function () {
+    var UA = navigator.userAgent || '';
+    var IOS = /iPad|iPhone|iPod/.test(UA) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+    var STANDALONE = navigator.standalone === true || !!(window.matchMedia && matchMedia('(display-mode: standalone)').matches);
+    var SUPPORTED = 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window && window.isSecureContext !== false;
+    var LATER = 'lc_push_later_' + ME.id;
+    var card = $('[data-push-card]'), row = $('[data-push-row]'), stateEl = $('[data-push-state]');
+    var reg = null, sub = null, key = null, busyNow = false, readyP = null;
+    // unsupported | install (iPhone, open in Safari) | reinstall (Home Screen app without push) | denied | off | on | error
+    var state = 'loading';
+
+    function b64ToBytes(s) {
+      s = String(s).replace(/-/g, '+').replace(/_/g, '/');
+      while (s.length % 4) s += '=';
+      var r = atob(s), a = new Uint8Array(r.length);
+      for (var i = 0; i < r.length; i++) a[i] = r.charCodeAt(i);
+      return a;
+    }
+    function bytesToB64(buf) {
+      var a = new Uint8Array(buf), s = '';
+      for (var i = 0; i < a.length; i++) s += String.fromCharCode(a[i]);
+      return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    }
+    /** Was this subscription made with the server's current key? */
+    function sameKey(s) {
+      try { var k = s.options && s.options.applicationServerKey; return !k || bytesToB64(k) === key; } catch (e) { return true; }
+    }
+    function setBadge(n) {
+      try {
+        if (typeof n !== 'number' || !navigator.setAppBadge) return;
+        (n > 0 ? navigator.setAppBadge(n) : navigator.clearAppBadge()).catch(function () {});
+      } catch (e) {}
+    }
+    function save(s) {
+      var j = s.toJSON();
+      return api('push_subscribe', { endpoint: j.endpoint, p256dh: j.keys.p256dh, auth: j.keys.auth }, 'POST')
+        .then(function (r) { sub = s; setBadge(r.badge); });
+    }
+    /** Give up on a push service that never answers, instead of "Checking…" forever. */
+    function limit(p, ms) {
+      return Promise.race([p, new Promise(function (res, rej) { setTimeout(function () { rej(new Error('The push service did not answer. Check the connection and try again.')); }, ms); })]);
+    }
+    function subscribe() {
+      return limit(reg.pushManager.getSubscription().then(function (old) {
+        if (old && !sameKey(old)) return old.unsubscribe().then(function () { return null; });
+        return old;
+      }).then(function (old) {
+        return old || reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64ToBytes(key) });
+      }), 20000).then(save);
+    }
+    function ready() {
+      if (!readyP) {
+        readyP = Promise.all([
+          navigator.serviceWorker.register('sw.js', { scope: './' }).then(function () { return navigator.serviceWorker.ready; }),
+          api('push_key')
+        ]).then(function (r) { reg = r[0]; key = r[1].key; });
+        readyP.catch(function () { readyP = null; });
+      }
+      return readyP;
+    }
+
+    var TEXT = {
+      loading: 'Checking…',
+      install: 'Add this site to your Home Screen first: tap Share, then “Add to Home Screen”, and open the app from there.',
+      reinstall: 'Needs iOS 16.4 or newer. If your iPhone is up to date, delete this Home Screen icon and add it again from Safari.',
+      unsupported: 'This browser can’t show notifications while the dashboard is closed.',
+      denied: IOS ? 'Blocked. Allow them in iPhone Settings → Notifications → this app.' : 'Blocked in this browser’s settings for this site.',
+      off: 'Off on this device. Turn on to be alerted even when the app is closed or the screen is locked.',
+      on: 'On for this device ✓ — even when the app is closed or the screen is locked.',
+      error: 'The server can’t send notifications yet (it needs PHP’s OpenSSL and cURL extensions).'
+    };
+    function render() {
+      if (row) {
+        row.hidden = state === 'unsupported';
+        if (stateEl) stateEl.textContent = TEXT[state] || '';
+        var on = $('[data-push-on]', row), test = $('[data-push-test]', row), off = $('[data-push-off]', row);
+        if (on) { on.hidden = state !== 'off'; on.disabled = busyNow; }
+        if (test) test.hidden = state !== 'on';
+        if (off) off.hidden = state !== 'on';
+      }
+      if (card) {
+        var later = +store(LATER) || 0;
+        var show = (state === 'off' || (state === 'install' && COARSE) || state === 'reinstall') && Date.now() - later > 3 * 864e5;
+        card.hidden = !show;
+        var b = $('[data-push-on]', card);
+        if (b) { b.hidden = state !== 'off'; b.disabled = busyNow; }
+        var t = $('[data-push-card-title]', card), d = $('[data-push-card-body]', card);
+        if (state === 'install') { t.textContent = 'Install the app to get notifications'; d.textContent = 'Tap Share ⬆︎, then “Add to Home Screen”. Open the app from your Home Screen and turn on notifications.'; }
+        else if (state === 'reinstall') { t.textContent = 'Notifications need a quick re-install'; d.textContent = TEXT.reinstall; }
+        else { t.textContent = 'Get notified of new chats'; d.textContent = 'Your ' + (IOS ? 'iPhone' : COARSE ? 'phone' : 'computer') + ' alerts you for every new visitor message, even when the app is closed or the screen is locked.'; }
+      }
+    }
+
+    function enable() {
+      if (busyNow) return;
+      busyNow = true; render();
+      // Ask first, straight from the tap: iPhone only shows the permission prompt for a user action.
+      var perm = Notification.permission === 'granted' ? Promise.resolve('granted') : new Promise(function (res) {
+        try { var r = Notification.requestPermission(res); if (r && r.then) r.then(res, function () { res('default'); }); } catch (e) { res('default'); }
+      });
+      perm.then(function (p) {
+        if (p !== 'granted') { var e = new Error('permission'); e.perm = p; throw e; }
+        return limit(ready(), 20000).then(subscribe);
+      }).then(function () {
+        state = 'on'; store(LATER, null);
+        toast('Notifications are on for this device.', 'success');
+        renderPrefs();
+      }, function (e) {
+        if (e && e.message === 'permission') {
+          state = Notification.permission === 'denied' ? 'denied' : 'off';
+          if (state === 'denied') toast(TEXT.denied, 'error');
+        } else if (e && e.message === 'push_unavailable') {
+          state = 'error'; toast(TEXT.error, 'error');
+        } else {
+          toast('Could not turn on notifications. ' + (e && e.status !== undefined ? errText(e) : (e && e.message) || ''), 'error');
+        }
+      }).then(function () { busyNow = false; render(); });
+    }
+    function disable() {
+      var s = sub;
+      state = 'off'; sub = null; render();
+      if (!s) return;
+      api('push_unsubscribe', { endpoint: s.endpoint }, 'POST').catch(function () {});
+      s.unsubscribe().catch(function () {});
+      toast('Notifications are off for this device.');
+    }
+    function test() {
+      if (!sub) return;
+      var b = $('[data-push-test]');
+      busy(b, true);
+      api('push_test', { endpoint: sub.endpoint }, 'POST').then(function (j) {
+        if (j.sent) toast(IOS || COARSE ? 'Test sent. Lock your phone: it should ring in a few seconds.' : 'Test notification sent.', 'success');
+        else toast('The push service refused it: ' + ((j.errors || [])[0] || 'unknown error'), 'error');
+      }, function (e) { toast('Could not send a test. ' + errText(e), 'error'); }).then(function () { busy(b, false); });
+    }
+
+    function init() {
+      if (!SUPPORTED) {
+        state = IOS ? (STANDALONE ? 'reinstall' : 'install') : 'unsupported';
+        return render();
+      }
+      // A tapped notification while the dashboard is open: show that chat.
+      navigator.serviceWorker.addEventListener('message', function (e) {
+        var d = e.data || {};
+        if (d.type !== 'lc-open') return;
+        if (d.conversation_id) openConversation(d.conversation_id); else if (d.url) location.href = d.url;
+      });
+      render();
+      limit(ready(), 20000).then(function () { return reg.pushManager.getSubscription(); }).then(function (s) {
+        if (Notification.permission === 'denied') { state = 'denied'; return; }
+        if (Notification.permission !== 'granted') { state = 'off'; return; }
+        // Permission given earlier: (re)register this device with the server on every open,
+        // so it follows whoever is logged in and survives key or browser changes.
+        return (s && sameKey(s) ? save(s) : subscribe()).then(function () { state = 'on'; }, function () { state = 'off'; });
+      }).catch(function (e) {
+        state = e && e.message === 'push_unavailable' ? 'error' : 'off';
+      }).then(render);
+    }
+
+    $$('[data-push-on]').forEach(function (b) { b.onclick = enable; });
+    $$('[data-push-off]').forEach(function (b) { b.onclick = disable; });
+    $$('[data-push-test]').forEach(function (b) { b.onclick = test; });
+    $$('[data-push-later]').forEach(function (b) { b.onclick = function () { store(LATER, Date.now()); render(); }; });
+    // Log out: this device stops getting the account's notifications (server side, see logout.php).
+    $$('form[action="logout.php"]').forEach(function (f) {
+      f.addEventListener('submit', function () {
+        if (!sub) return;
+        var i = f.querySelector('input[name="push_endpoint"]') || el('input', null, null, f);
+        i.type = 'hidden'; i.name = 'push_endpoint'; i.value = sub.endpoint;
+      });
+    });
+    init();
+    return { isOn: function () { return state === 'on'; }, badge: setBadge };
+  })();
+
   /* ---------- online / away ---------- */
   var awayBtn = $('[data-away-toggle]');
   function renderAway(away) {
@@ -465,6 +646,7 @@
         });
         $$('[data-badge-total]').forEach(function (b) { b.textContent = j.unread_chats; b.hidden = !j.unread_chats; });
         document.title = (j.unread_chats ? '(' + j.unread_chats + ') ' : '') + BASE_TITLE;
+        Push.badge(j.unread_chats); // red number on the Home Screen icon
         renderAway(j.is_away);
         if (j.prefs && (!notifPop || notifPop.hidden) && !prefTimer && !prefSaving) { PREFS = j.prefs; renderPrefs(); }
         Notifier.handle(j);

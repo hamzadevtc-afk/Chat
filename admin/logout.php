@@ -10,6 +10,10 @@ if ($_SERVER['REQUEST_METHOD'] !== 'POST' || !csrf_valid($_POST['_csrf'] ?? null
 }
 $u = current_user();
 if ($u) {
+    // This phone / browser stops getting this account's notifications (sent by admin.js).
+    if (!empty($_POST['push_endpoint'])) {
+        push_delete_subscription((string)$_POST['push_endpoint'], (int)$u['id']);
+    }
     foreach (q('SELECT conversation_id FROM conversation_viewers WHERE user_id = ?', [$u['id']])->fetchAll(PDO::FETCH_COLUMN) as $cid) {
         leave_conversation((int)$cid, $u);
     }

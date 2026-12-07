@@ -14,6 +14,21 @@ function sidebar_projects(array $u): array
               FROM projects p WHERE p.id IN (' . in_placeholders($ids) . ') ORDER BY p.name', $ids)->fetchAll();
 }
 
+/**
+ * Tags that make the dashboard installable as a phone app ("Add to Home Screen"):
+ * its own icon and name, full screen, and (iPhone, iOS 16.4+) push notifications.
+ */
+function app_head_tags(): string
+{
+    $name = e(app_setting('app_name') ?: 'Live Chat');
+    return '<link rel="manifest" href="manifest.php?v=' . APP_VERSION . '">'
+        . '<link rel="apple-touch-icon" href="assets/icons/apple-touch-icon.png">'
+        . '<link rel="icon" type="image/png" sizes="192x192" href="assets/icons/icon-192.png">'
+        . '<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes">'
+        . '<meta name="apple-mobile-web-app-title" content="' . $name . '">'
+        . '<meta name="apple-mobile-web-app-status-bar-style" content="default">';
+}
+
 /** CSS variables for the dashboard theme (admin → Settings). */
 function app_theme_css(): string
 {
@@ -60,6 +75,7 @@ function layout_start(string $title, string $active, array $u, string $bodyClass
 <meta name="csrf-token" content="<?= e(csrf_token()) ?>">
 <meta name="theme-color" content="<?= e(valid_color(app_setting('primary_color')) ? app_setting('primary_color') : '#6A36AE') ?>">
 <title><?= e($title) ?> — <?= e($app) ?></title>
+<?= app_head_tags() ?>
 <link rel="stylesheet" href="assets/admin.css?v=<?= APP_VERSION ?>">
 <style><?= app_theme_css() ?></style>
 </head>
@@ -94,6 +110,14 @@ function layout_start(string $title, string $active, array $u, string $bodyClass
         <label class="switch-row"><span><strong>Desktop alerts</strong><small data-desktop-state>When this tab is in the background</small></span>
           <input type="checkbox" role="switch" data-pref="desktop"></label>
         <button type="button" class="btn ghost sm" data-ask-permission hidden>Allow browser notifications</button>
+        <div class="push-row" data-push-row hidden>
+          <span><strong>Lock-screen notifications</strong><small data-push-state>On this device, even when the app is closed</small></span>
+          <div class="push-actions">
+            <button type="button" class="btn primary sm" data-push-on hidden><?= icon('bell') ?>Turn on</button>
+            <button type="button" class="btn ghost sm" data-push-test hidden>Send test</button>
+            <button type="button" class="btn ghost sm" data-push-off hidden>Turn off</button>
+          </div>
+        </div>
         <label class="switch-row"><span><strong>Only my chats</strong><small>Alert only for chats assigned to me or unassigned</small></span>
           <input type="checkbox" role="switch" data-pref="only_mine"></label>
         <p class="muted xs">Saved to your account, so it applies on every device.</p>
@@ -114,6 +138,17 @@ function layout_start(string $title, string $active, array $u, string $bodyClass
 <div class="sound-unlock" data-sound-unlock hidden role="status">
   <?= icon('volume') ?><span>Your browser blocked alert sounds until you interact with the page.</span>
   <button type="button" class="btn sm primary" data-unlock-sound>Enable sound</button>
+</div>
+<div class="push-card" data-push-card hidden role="dialog" aria-labelledby="pushCardTitle">
+  <span class="push-card-icon"><?= icon('bell') ?></span>
+  <div class="push-card-text">
+    <strong id="pushCardTitle" data-push-card-title>Get notified of new chats</strong>
+    <span data-push-card-body>Your phone rings for every new visitor message, even when the screen is locked.</span>
+  </div>
+  <div class="push-card-actions">
+    <button type="button" class="btn primary" data-push-on>Turn on notifications</button>
+    <button type="button" class="btn ghost" data-push-later>Not now</button>
+  </div>
 </div>
 <div class="shell">
   <aside class="sidebar" id="sidebar">

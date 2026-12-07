@@ -14,12 +14,16 @@ const DB = {
   pass: process.env.LC_TEST_DB_PASS ?? 'lcpass',
 };
 
+/** Port of the fake push service the push tests run (api.test.mjs). */
+export const PUSH_PORT = 8199;
+
 export function writeConfig(name, dbName, port) {
   mkdirSync(TMP, { recursive: true });
   const file = join(TMP, name + '.php');
   writeFileSync(file, `<?php return ${phpArray({
     db_host: DB.host, db_port: DB.port, db_name: dbName, db_user: DB.user, db_pass: DB.pass,
     base_url: `http://127.0.0.1:${port}`, client_ip_header: 'HTTP_X_TEST_IP', debug: false,
+    push_test_receiver: `http://127.0.0.1:${PUSH_PORT}/push/`,
   })};\n`);
   return file;
 }

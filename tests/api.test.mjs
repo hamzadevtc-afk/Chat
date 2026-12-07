@@ -3,7 +3,9 @@ import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
-import { freshInstall, Client, Visitor, sql, one, sleep, writeConfig, startServer, ROOT } from './lib.mjs';
+import crypto from 'node:crypto';
+import http from 'node:http';
+import { freshInstall, Client, Visitor, sql, one, sleep, writeConfig, startServer, ROOT, PUSH_PORT } from './lib.mjs';
 
 let E, admin, sam, kim, olly, base;
 const ORIGIN = 'https://www.example.test';
@@ -24,7 +26,7 @@ after(() => {
 
 /* ---------------- install + schema ---------------- */
 test('installer ran migrations to the latest schema', () => {
-  assert.equal(one(E.cfg, "SELECT value FROM settings WHERE name='schema_version'").value, '3');
+  assert.equal(one(E.cfg, "SELECT value FROM settings WHERE name='schema_version'").value, '4');
   for (const t of ['conversation_events', 'conversation_viewers', 'audit_log']) {
     assert.equal(sql(E.cfg, `SHOW TABLES LIKE '${t}'`).length, 1, t);
   }
@@ -398,6 +400,173 @@ test('trash retention purges expired conversations and records it', async () => 
   assert.equal(one(E.cfg, `SELECT action FROM audit_log WHERE target='conversation:${cid}' ORDER BY id DESC LIMIT 1`).action, 'purge_expired');
 });
 
+/* ---------------- push notifications (phone Home Screen app, closed browsers) ---------------- */
+// A fake push service stands in for Apple's / Google's: it records each request, and the test
+// decrypts it with the "phone's" private key exactly as the real phone would (RFC 8291).
+function fakePhone(name) {
+  const ecdh = crypto.createECDH('prime256v1'); ecdh.generateKeys();
+  const auth = crypto.randomBytes(16);
+  return {
+    name, ecdh, auth,
+    endpoint: `http://127.0.0.1:${PUSH_PORT}/push/${name}`,
+    sub() { return { endpoint: this.endpoint, p256dh: ecdh.getPublicKey().toString('base64url'), auth: auth.toString('base64url') }; },
+    decrypt(buf) {
+      const hk = (salt, ikm, info, n) => crypto.createHmac('sha256', crypto.createHmac('sha256', salt).update(ikm).digest()).update(Buffer.concat([info, Buffer.from([1])])).digest().subarray(0, n);
+      const salt = buf.subarray(0, 16), idlen = buf[20], asPub = buf.subarray(21, 21 + idlen), ct = buf.subarray(21 + idlen);
+      const ikm = hk(auth, ecdh.computeSecret(asPub), Buffer.concat([Buffer.from('WebPush: info\0'), ecdh.getPublicKey(), asPub]), 32);
+      const d = crypto.createDecipheriv('aes-128-gcm', hk(salt, ikm, Buffer.from('Content-Encoding: aes128gcm\0'), 16), hk(salt, ikm, Buffer.from('Content-Encoding: nonce\0'), 12));
+      d.setAuthTag(ct.subarray(-16));
+      const plain = Buffer.concat([d.update(ct.subarray(0, -16)), d.final()]);
+      assert.equal(plain.at(-1), 2, 'last-record delimiter');
+      return JSON.parse(plain.subarray(0, -1).toString());
+    },
+  };
+}
+const pushInbox = [];
+let pushServer, pushStatus = {};
+const phones = { admin: fakePhone('admin'), sam: fakePhone('sam'), kim: fakePhone('kim'), olly: fakePhone('olly') };
+async function pushesFor(fn) {
+  pushInbox.length = 0;
+  await fn();
+  await sleep(150);
+  const out = {};
+  for (const p of pushInbox) (out[p.name] ||= []).push(p);
+  return out;
+}
+
+test('push: setup fake push service', async () => {
+  pushServer = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', c => chunks.push(c));
+    req.on('end', () => {
+      const name = req.url.split('/').pop();
+      pushInbox.push({ name, headers: req.headers, body: Buffer.concat(chunks) });
+      res.writeHead(pushStatus[name] || 201); res.end();
+    });
+  });
+  await new Promise(r => pushServer.listen(PUSH_PORT, '127.0.0.1', r));
+});
+
+test('push: server key is stable; subscriptions are validated', async () => {
+  const a = await sam.api('push_key'), b = await kim.api('push_key');
+  assert.equal(a.status, 200);
+  assert.match(a.json.key, /^[A-Za-z0-9_-]{87}$/);
+  assert.equal(a.json.key, b.json.key);
+  assert.equal((await new Client(base).api('push_key')).status, 401);
+  const good = phones.sam.sub();
+  assert.equal((await sam.req('/admin/api.php?action=push_subscribe', { method: 'POST', form: good })).status, 403, 'CSRF required');
+  for (const endpoint of ['http://fcm.googleapis.com/x', 'https://127.0.0.1/x', 'https://evil.test/push', 'https://push.apple.com.evil.test/x', 'file:///etc/passwd']) {
+    const r = await sam.api('push_subscribe', { ...good, endpoint }, 'POST');
+    assert.equal(r.json.error, 'bad_endpoint', endpoint);
+  }
+  assert.equal((await sam.api('push_subscribe', { ...good, p256dh: 'AAAA' }, 'POST')).json.error, 'bad_keys');
+  assert.equal((await sam.api('push_subscribe', { ...good, auth: '' }, 'POST')).json.error, 'bad_keys');
+  // Real Apple / Google endpoints are accepted.
+  const apple = await sam.api('push_subscribe', { ...good, endpoint: 'https://web.push.apple.com/QGx1yZ' }, 'POST');
+  assert.equal(apple.status, 200);
+  assert.equal((await sam.api('push_unsubscribe', { endpoint: 'https://web.push.apple.com/QGx1yZ' }, 'POST')).status, 200);
+  assert.equal(one(E.cfg, "SELECT COUNT(*) n FROM push_subscriptions").n, 0);
+});
+
+test('push: a visitor message reaches every team member of that project, encrypted and signed', async () => {
+  for (const [who, c] of [['admin', admin], ['sam', sam], ['kim', kim], ['olly', olly]]) {
+    assert.equal((await c.api('push_subscribe', phones[who].sub(), 'POST')).status, 200);
+  }
+  const key = (await sam.api('push_key')).json.key;
+  const v = new Visitor(base, E.keys.Alpha, ORIGIN, '10.77.0.1');
+  const got = await pushesFor(() => v.send('Hello, is anyone there?', { name: 'Paula Push' }));
+  assert.deepEqual(Object.keys(got).sort(), ['admin', 'kim', 'sam'], 'Alpha team only (not Olly, who works on Beta)');
+  const cid = +one(E.cfg, "SELECT id FROM conversations WHERE visitor_name = 'Paula Push'").id;
+  for (const [who, [p]] of Object.entries(got)) {
+    assert.equal(p.headers['content-encoding'], 'aes128gcm');
+    assert.equal(p.headers.urgency, 'high');
+    assert.ok(+p.headers.ttl > 0);
+    const msg = phones[who].decrypt(p.body);
+    assert.equal(msg.title, 'Paula Push · Alpha');
+    assert.equal(msg.body, 'Hello, is anyone there?');
+    assert.equal(msg.url, 'inbox.php?c=' + cid);
+    assert.ok(msg.badge >= 1);
+    // VAPID: a JWT for this push service, signed with the key browsers subscribed with.
+    const m = p.headers.authorization.match(/^vapid t=([^.]+)\.([^.]+)\.([^,]+), k=(.+)$/);
+    assert.ok(m, p.headers.authorization);
+    assert.equal(m[4], key);
+    const claims = JSON.parse(Buffer.from(m[2], 'base64url'));
+    assert.equal(claims.aud, `http://127.0.0.1:${PUSH_PORT}`);
+    assert.ok(claims.exp > Date.now() / 1000 && claims.exp <= Date.now() / 1000 + 24 * 3600);
+    assert.match(claims.sub, /^(mailto:|https:)/);
+    const pub = Buffer.from(key, 'base64url');
+    const jwk = { kty: 'EC', crv: 'P-256', x: pub.subarray(1, 33).toString('base64url'), y: pub.subarray(33).toString('base64url') };
+    assert.ok(crypto.verify('sha256', Buffer.from(m[1] + '.' + m[2]), { key: crypto.createPublicKey({ key: jwk, format: 'jwk' }), dsaEncoding: 'ieee-p1363' }, Buffer.from(m[3], 'base64url')), 'JWT signature');
+  }
+});
+
+test('push: no push to whoever is looking at the chat; "Only my chats" is honoured', async () => {
+  const v = new Visitor(base, E.keys.Alpha, ORIGIN, '10.77.0.2');
+  await pushesFor(() => v.send('first', { name: 'Vera Viewer' }));
+  const cid = +one(E.cfg, "SELECT id FROM conversations WHERE visitor_name = 'Vera Viewer'").id;
+  // Sam has the chat open on screen.
+  await sam.api('heartbeat', { viewing: cid, since: 0 }, 'POST');
+  let got = await pushesFor(() => v.send('second'));
+  assert.deepEqual(Object.keys(got).sort(), ['admin', 'kim']);
+  // Kim only wants her own chats; this one goes to Sam.
+  await sam.api('leave', { conversation_id: cid }, 'POST');
+  await kim.api('set_prefs', { only_mine: 1 }, 'POST');
+  await sam.api('assign', { conversation_id: cid, user_id: E.ids.sam }, 'POST');
+  got = await pushesFor(() => v.send('third'));
+  assert.deepEqual(Object.keys(got).sort(), ['admin', 'sam']);
+  await kim.api('set_prefs', { only_mine: 0 }, 'POST');
+});
+
+test('push: a phone the push service no longer knows (410) is forgotten', async () => {
+  pushStatus.kim = 410;
+  await pushesFor(() => new Visitor(base, E.keys.Alpha, ORIGIN, '10.77.0.3').send('anyone?'));
+  delete pushStatus.kim;
+  assert.equal(one(E.cfg, `SELECT COUNT(*) n FROM push_subscriptions WHERE user_id = ${E.ids.kim}`).n, 0);
+  assert.equal(one(E.cfg, `SELECT COUNT(*) n FROM push_subscriptions WHERE user_id = ${E.ids.sam}`).n, 1);
+});
+
+test('push: test notification goes to this device only; log out stops this device', async () => {
+  const got = await pushesFor(async () => {
+    const r = await sam.api('push_test', { endpoint: phones.sam.endpoint }, 'POST');
+    assert.equal(r.json.sent, 1);
+  });
+  assert.deepEqual(Object.keys(got), ['sam']);
+  assert.match(phones.sam.decrypt(got.sam[0].body).title, /Notifications are on/);
+  assert.equal((await kim.api('push_test', {}, 'POST')).json.error, 'no_devices');
+  // Another user's device can't be removed by someone else.
+  await kim.api('push_unsubscribe', { endpoint: phones.sam.endpoint }, 'POST');
+  assert.equal(one(E.cfg, `SELECT COUNT(*) n FROM push_subscriptions WHERE user_id = ${E.ids.sam}`).n, 1);
+  // Logging out on a device (the dashboard sends that device's endpoint along) stops it.
+  const c = new Client(base);
+  await c.login('sam@example.test', 'agentpass123');
+  await c.req('/admin/logout.php', { method: 'POST', form: { _csrf: c.csrf, push_endpoint: phones.sam.endpoint } });
+  assert.equal(one(E.cfg, `SELECT COUNT(*) n FROM push_subscriptions WHERE user_id = ${E.ids.sam}`).n, 0);
+  // A device moves to whoever subscribes it next (shared phone, new log in).
+  await kim.api('push_subscribe', phones.admin.sub(), 'POST');
+  assert.equal(one(E.cfg, `SELECT user_id FROM push_subscriptions WHERE endpoint = '${phones.admin.endpoint}'`).user_id, E.ids.kim);
+  sql(E.cfg, 'DELETE FROM push_subscriptions');
+  pushServer.close();
+});
+
+test('installable app: manifest, icons, service worker; login returns to the tapped chat', async () => {
+  const m = await new Client(base).req('/admin/manifest.php');
+  assert.equal(m.status, 200);
+  assert.match(m.headers.get('content-type'), /application\/manifest\+json/);
+  assert.equal(m.json.display, 'standalone');
+  assert.equal(m.json.name, 'Test Chat');
+  for (const ic of m.json.icons) assert.equal((await fetch(base + '/admin/' + ic.src)).status, 200, ic.src);
+  assert.equal((await fetch(base + '/admin/sw.js')).status, 200);
+  const login = await new Client(base).req('/admin/login.php');
+  assert.match(login.text, /rel="manifest"/);
+  assert.match(login.text, /rel="apple-touch-icon"/);
+  // Tapping a notification while logged out: log in, then land on that chat.
+  const c = new Client(base);
+  assert.equal((await c.req('/admin/inbox.php?c=5')).headers.get('location'), 'login.php');
+  await c.page('/admin/login.php');
+  const r = await c.req('/admin/login.php', { method: 'POST', form: { _csrf: c.csrf, email: 'sam@example.test', password: 'agentpass123' } });
+  assert.equal(r.headers.get('location'), 'inbox.php?c=5');
+});
+
 /* ---------------- auth hardening ---------------- */
 test('logout needs POST + CSRF; GET does not log you out', async () => {
   const c = new Client(base);
@@ -451,7 +620,7 @@ test('an existing v1 database upgrades itself on the first request, idempotently
     assert.equal(p.json.messages.length, 1, 'system line is no longer shown to the visitor');
     const ev = one(cfg, "SELECT type, actor_name FROM conversation_events WHERE conversation_id=1");
     assert.deepEqual([ev.type, ev.actor_name], ['closed', 'Old Agent']);
-    assert.equal(one(cfg, "SELECT value FROM settings WHERE name='schema_version'").value, '3');
+    assert.equal(one(cfg, "SELECT value FROM settings WHERE name='schema_version'").value, '4');
     assert.equal(+one(cfg, 'SELECT last_visitor_message_id x FROM conversations WHERE id=1').x, 1);
     // run the migration again from scratch: no errors, no duplicate indexes
     sql(cfg, "DELETE FROM settings WHERE name='schema_version'");

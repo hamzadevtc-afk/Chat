@@ -300,6 +300,8 @@ function action_send(array $project, array $settings): never
         throw $ex;
     }
 
+    // Ring the team's phones, after the visitor already has the answer.
+    after_response(fn() => push_visitor_message($convId, $msgId));
     $m = q('SELECT * FROM messages WHERE id = ?', [$msgId])->fetch();
     json_ok(['token' => $token, 'online' => $online, 'message' => visitor_message_out($m)]);
 }
