@@ -15,7 +15,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     verify_csrf_form();
     $email = strtolower(trim((string)($_POST['email'] ?? '')));
     $next = (string)($_SESSION['after_login'] ?? '');
-    $res = attempt_login($email, (string)($_POST['password'] ?? ''));
+    $res = attempt_login($email, (string)($_POST['password'] ?? ''), !empty($_POST['remember']));
     if (is_array($res)) {
         // e.g. the chat a notification was tapped for (only pages of this dashboard)
         redirect(preg_match('/^[a-z_]+\.php(\?[A-Za-z0-9=&_%-]*)?$/', $next) ? $next : 'index.php');
@@ -38,6 +38,7 @@ $logo = app_setting('logo_url');
     <?= csrf_field() ?>
     <label>Email<input type="email" name="email" required autocomplete="username" value="<?= e($email) ?>" autofocus></label>
     <label>Password<input type="password" name="password" required autocomplete="current-password"></label>
+    <label class="check"><input type="checkbox" name="remember" value="1" checked><span>Keep me signed in on this device</span></label>
     <button class="btn primary block">Log in</button>
   </form>
 </div>

@@ -8,7 +8,7 @@
  */
 declare(strict_types=1);
 
-const SCHEMA_VERSION = 7;
+const SCHEMA_VERSION = 8;
 
 /**
  * Called on every request: one primary-key lookup. (No file cache: a cached
@@ -93,6 +93,10 @@ function migrate(): void
         if ($v < 7) {
             migrate_v7();
             q("INSERT INTO settings (name, value) VALUES ('schema_version', '7') ON DUPLICATE KEY UPDATE value = '7'");
+        }
+        if ($v < 8) {
+            migrate_v8();
+            q("INSERT INTO settings (name, value) VALUES ('schema_version', '8') ON DUPLICATE KEY UPDATE value = '8'");
         }
     } finally {
         $pdo->query("SELECT RELEASE_LOCK('lc_migrate')");
@@ -315,5 +319,26 @@ function migrate_v7(): void
         created_by INT UNSIGNED NULL,
         created_at DATETIME NOT NULL,
         UNIQUE KEY uq_token (token)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
+}
+
+/**
+ * v8: "Keep me signed in". One row per device; the cookie holds a selector and a secret whose
+ * SHA-256 is stored here, so a copy of the database cannot be used to sign in.
+ */
+function migrate_v8(): void
+{
+    db()->exec("CREATE TABLE IF NOT EXISTS remember_tokens (
+        id             INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+        user_id        INT UNSIGNED NOT NULL,
+        selector       CHAR(24) NOT NULL,
+        validator_hash CHAR(64) NOT NULL,
+        pwv            CHAR(20) NOT NULL,
+        created_at     DATETIME NOT NULL,
+        last_used_at   DATETIME NOT NULL,
+        expires_at     DATETIME NOT NULL,
+        UNIQUE KEY uq_selector (selector),
+        KEY idx_user (user_id),
+        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
 }

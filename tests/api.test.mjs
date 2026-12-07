@@ -26,7 +26,7 @@ after(() => {
 
 /* ---------------- install + schema ---------------- */
 test('installer ran migrations to the latest schema', () => {
-  assert.equal(one(E.cfg, "SELECT value FROM settings WHERE name='schema_version'").value, '7');
+  assert.equal(one(E.cfg, "SELECT value FROM settings WHERE name='schema_version'").value, '8');
   for (const t of ['conversation_events', 'conversation_viewers', 'audit_log']) {
     assert.equal(sql(E.cfg, `SHOW TABLES LIKE '${t}'`).length, 1, t);
   }
@@ -699,7 +699,7 @@ test('an existing v1 database upgrades itself on the first request, idempotently
     assert.equal(p.json.messages.length, 1, 'system line is no longer shown to the visitor');
     const ev = one(cfg, "SELECT type, actor_name FROM conversation_events WHERE conversation_id=1");
     assert.deepEqual([ev.type, ev.actor_name], ['closed', 'Old Agent']);
-    assert.equal(one(cfg, "SELECT value FROM settings WHERE name='schema_version'").value, '7');
+    assert.equal(one(cfg, "SELECT value FROM settings WHERE name='schema_version'").value, '8');
     assert.equal(+one(cfg, 'SELECT last_visitor_message_id x FROM conversations WHERE id=1').x, 1);
     // run the migration again from scratch: no errors, no duplicate indexes
     sql(cfg, "DELETE FROM settings WHERE name='schema_version'");
@@ -1063,4 +1063,48 @@ test('project page shows the picture upload fields', async () => {
   assert.match(r.text, /data-upload-for="f_launcher_image"/);
   assert.match(r.text, /name="w\[avatar_bg\]"/);
   assert.match(r.text, /name="w\[launcher_status\]"/);
+});
+
+/* ---------------- Keep me signed in ---------------- */
+test('keep me signed in: survives the session ending; logout and password changes end it', async () => {
+  const c = new Client(base);
+  await c.page('/admin/login.php');
+  assert.match((await c.page('/admin/login.php')).text, /name="remember" value="1" checked/);
+  await c.req('/admin/login.php', { method: 'POST', form: { _csrf: c.csrf, email: 'admin@example.test', password: 'adminpass123', remember: '1' } });
+  assert.match(c.cookies.lcrem || '', /^[a-f0-9]{24}(:|%3A)[a-f0-9]{64}$/);
+  const row = one(E.cfg, 'SELECT validator_hash FROM remember_tokens ORDER BY id DESC LIMIT 1');
+  assert.ok(!decodeURIComponent(c.cookies.lcrem).includes(row.validator_hash), 'only a hash is stored');
+
+  // Browser restarted / session expired on the server: signed straight back in.
+  delete c.cookies.lcsid;
+  let r = await c.page('/admin/index.php');
+  assert.equal(r.status, 200);
+  assert.ok(c.csrf);
+  assert.equal((await c.api('conversations')).status, 200);
+
+  // A guessed or altered cookie does nothing.
+  const evil = new Client(base);
+  evil.cookies.lcrem = decodeURIComponent(c.cookies.lcrem).replace(/.$/, ch => ch === 'a' ? 'b' : 'a');
+  assert.equal((await evil.req('/admin/index.php')).status, 303);
+
+  // Logout forgets this device.
+  const saved = c.cookies.lcrem;
+  await c.req('/admin/logout.php', { method: 'POST', form: { _csrf: c.csrf } });
+  const again = new Client(base); again.cookies.lcrem = saved;
+  assert.equal((await again.req('/admin/index.php')).status, 303);
+
+  // Without the tick, nothing is remembered.
+  const plain = new Client(base);
+  await plain.login('sam@example.test', 'agentpass123');
+  assert.equal(plain.cookies.lcrem, undefined);
+
+  // A password change (here by an admin) ends every remembered device.
+  const k = new Client(base);
+  await k.page('/admin/login.php');
+  await k.req('/admin/login.php', { method: 'POST', form: { _csrf: k.csrf, email: 'kim@example.test', password: 'agentpass123', remember: '1' } });
+  const hash = execFileSync('php', ['-r', 'echo password_hash("agentpass999", PASSWORD_DEFAULT);']).toString();
+  sql(E.cfg, `UPDATE users SET password_hash = '${hash}' WHERE id = ${E.ids.kim}`);
+  delete k.cookies.lcsid;
+  assert.equal((await k.req('/admin/index.php')).status, 303);
+  assert.equal(+one(E.cfg, `SELECT COUNT(*) AS n FROM remember_tokens WHERE user_id = ${E.ids.kim}`).n, 0);
 });

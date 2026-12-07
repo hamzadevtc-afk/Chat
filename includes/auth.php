@@ -2,6 +2,8 @@
 declare(strict_types=1);
 
 const SESSION_IDLE_SECONDS = 8 * 3600;
+const REMEMBER_COOKIE = 'lcrem';
+const REMEMBER_DAYS = 400;             // browsers keep a cookie at most 400 days; renewed on every visit
 const LOGIN_MAX_FAILS = 5;
 const LOGIN_LOCK_MINUTES = 15;
 const LOGIN_MAX_FAILS_PER_IP = 20;
@@ -46,6 +48,80 @@ function start_session(): void
         session_regenerate_id(true);
     }
     $_SESSION['last_activity'] = $now;
+    if (empty($_SESSION['uid']) && isset($_COOKIE[REMEMBER_COOKIE])) {
+        remember_restore();
+    }
+}
+
+/* ---------- "Keep me signed in" ---------- */
+
+function remember_set_cookie(string $value, int $expires): void
+{
+    if (headers_sent()) {
+        return;
+    }
+    setcookie(REMEMBER_COOKIE, $value, [
+        'expires' => $expires, 'path' => '/', 'secure' => is_https(), 'httponly' => true, 'samesite' => 'Lax',
+    ]);
+}
+
+/** Remember this device for the user (after a successful login). */
+function remember_issue(int $userId, string $pwv): void
+{
+    $selector = bin2hex(random_bytes(12));
+    $validator = bin2hex(random_bytes(32));
+    q('INSERT INTO remember_tokens (user_id, selector, validator_hash, pwv, created_at, last_used_at, expires_at)
+       VALUES (?, ?, ?, ?, UTC_TIMESTAMP(), UTC_TIMESTAMP(), UTC_TIMESTAMP() + INTERVAL ' . REMEMBER_DAYS . ' DAY)',
+        [$userId, $selector, hash('sha256', $validator), $pwv]);
+    remember_set_cookie($selector . ':' . $validator, time() + REMEMBER_DAYS * 86400);
+    $_SESSION['rem'] = $selector;
+    if (random_int(1, 20) === 1) {
+        q('DELETE FROM remember_tokens WHERE expires_at < UTC_TIMESTAMP()');
+    }
+}
+
+/** The remember-me row matching this browser's cookie, or null (bad / expired / password changed). */
+function remember_lookup(): ?array
+{
+    $raw = (string)($_COOKIE[REMEMBER_COOKIE] ?? '');
+    if (!preg_match('/^([a-f0-9]{24}):([a-f0-9]{64})$/', $raw, $m)) {
+        return null;
+    }
+    $t = q('SELECT t.*, u.password_hash FROM remember_tokens t JOIN users u ON u.id = t.user_id
+            WHERE t.selector = ? AND t.expires_at > UTC_TIMESTAMP()', [$m[1]])->fetch();
+    if (!$t || !hash_equals((string)$t['validator_hash'], hash('sha256', $m[2]))) {
+        return null;
+    }
+    if (!hash_equals(password_fingerprint((string)$t['password_hash']), (string)$t['pwv'])) {
+        q('DELETE FROM remember_tokens WHERE id = ?', [$t['id']]); // password changed since: this device must log in again
+        return null;
+    }
+    return $t;
+}
+
+/** Sign this browser back in from its remember-me cookie (session ended, browser or phone restarted). */
+function remember_restore(): void
+{
+    $t = remember_lookup();
+    if (!$t) {
+        remember_set_cookie('', time() - 3600);
+        return;
+    }
+    session_regenerate_id(true);
+    $_SESSION = ['uid' => (int)$t['user_id'], 'last_activity' => time(), 'pwv' => $t['pwv'], 'rem' => $t['selector']];
+    // Sliding expiry: every visit pushes the end date out again.
+    q('UPDATE remember_tokens SET last_used_at = UTC_TIMESTAMP(), expires_at = UTC_TIMESTAMP() + INTERVAL ' . REMEMBER_DAYS . ' DAY WHERE id = ?', [$t['id']]);
+    remember_set_cookie((string)$_COOKIE[REMEMBER_COOKIE], time() + REMEMBER_DAYS * 86400);
+}
+
+/** Forget this device (logout). */
+function remember_forget(): void
+{
+    $raw = (string)($_COOKIE[REMEMBER_COOKIE] ?? '');
+    if (preg_match('/^([a-f0-9]{24}):/', $raw, $m)) {
+        q('DELETE FROM remember_tokens WHERE selector = ?', [$m[1]]);
+    }
+    remember_set_cookie('', time() - 3600);
 }
 
 function password_fingerprint(string $hash): string
@@ -198,7 +274,7 @@ function login_locked(string $email, string $ip): bool
 }
 
 /** Returns the user on success, or an error string. */
-function attempt_login(string $email, string $password)
+function attempt_login(string $email, string $password, bool $remember = false)
 {
     $email = strtolower(trim($email));
     $ip = ip_bucket(client_ip()); // IPv6: one /64 network counts as one address
@@ -226,12 +302,16 @@ function attempt_login(string $email, string $password)
     session_regenerate_id(true);
     $_SESSION = ['uid' => (int)$u['id'], 'last_activity' => time(), 'pwv' => password_fingerprint((string)$u['password_hash'])];
     q('UPDATE users SET last_seen_at = UTC_TIMESTAMP() WHERE id = ?', [$u['id']]);
+    if ($remember) {
+        remember_issue((int)$u['id'], $_SESSION['pwv']);
+    }
     return $u;
 }
 
 function logout(): void
 {
     start_session();
+    remember_forget();
     $_SESSION = [];
     if (ini_get('session.use_cookies')) {
         $p = session_get_cookie_params();

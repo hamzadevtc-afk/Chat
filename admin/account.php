@@ -27,6 +27,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $newHash = password_hash($new, PASSWORD_DEFAULT);
             q('UPDATE users SET password_hash = ? WHERE id = ?', [$newHash, $u['id']]);
             $_SESSION['pwv'] = password_fingerprint($newHash); // stay signed in here; other devices are signed out
+            q('DELETE FROM remember_tokens WHERE user_id = ?', [$u['id']]);
+            if (isset($_COOKIE[REMEMBER_COOKIE])) {
+                remember_issue((int)$u['id'], $_SESSION['pwv']); // this device stays remembered
+            }
             session_regenerate_id(true);
         }
         flash('Account updated.');
