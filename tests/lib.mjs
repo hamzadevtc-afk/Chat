@@ -16,6 +16,8 @@ const DB = {
 
 /** Port of the fake push service the push tests run (api.test.mjs). */
 export const PUSH_PORT = 8199;
+/** Port of the fake ipapi.is + Cloudflare Turnstile service (api.test.mjs). */
+export const FAKE_PORT = 8198;
 
 export function writeConfig(name, dbName, port) {
   mkdirSync(TMP, { recursive: true });
@@ -24,6 +26,9 @@ export function writeConfig(name, dbName, port) {
     db_host: DB.host, db_port: DB.port, db_name: dbName, db_user: DB.user, db_pass: DB.pass,
     base_url: `http://127.0.0.1:${port}`, client_ip_header: 'HTTP_X_TEST_IP', debug: false,
     push_test_receiver: `http://127.0.0.1:${PUSH_PORT}/push/`,
+    min_chat_seconds: 0,
+    ip_lookup_url: `http://127.0.0.1:${FAKE_PORT}/ipapi/`,
+    turnstile_verify_url: `http://127.0.0.1:${FAKE_PORT}/turnstile`,
   })};\n`);
   return file;
 }
@@ -97,7 +102,9 @@ export class Visitor {
       .then(async r => ({ status: r.status, json: await r.json() }));
   }
   async send(body, extra = {}) {
-    const r = await this.call('send', { token: this.token, body, name: 'Test Visitor', email: 'visitor@example.test', ...extra });
+    // A new chat needs the signed pass the chat box gets with its settings.
+    if (!this.token && !('pass' in extra)) this.pass = (await this.call('config')).json.pass || '';
+    const r = await this.call('send', { token: this.token, body, name: 'Test Visitor', email: 'visitor@example.test', ...(this.token ? {} : { pass: this.pass }), ...extra });
     if (r.json?.ok) this.token = r.json.token;
     return r;
   }

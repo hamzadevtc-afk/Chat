@@ -32,6 +32,8 @@ $routes = [
     'push_subscribe'       => 'POST',
     'push_unsubscribe'     => 'POST',
     'push_test'            => 'POST',
+    'block'                => 'POST',
+    'unblock'              => 'POST',
 ];
 if (!isset($routes[$action])) {
     json_err('unknown_action', 400);
@@ -105,6 +107,20 @@ function conversation_out(array $c, array $u): array
         'created_at'       => iso($c['created_at']),
         'team'             => array_map(fn($r) => ['id' => (int)$r['id'], 'name' => $r['name']], project_team((int)$c['project_id'])),
         'can_delete'       => is_admin($u),
+        // Visitor details panel: journey from the widget, IP facts, bot-check result, verdict.
+        'visitor'          => [
+            'info'       => json_decode((string)($c['visitor_info'] ?? ''), true),
+            'ip'         => json_decode((string)($c['ip_info'] ?? ''), true),
+            'lookup'     => !ip_lookup_enabled() ? 'off' : (!ip_is_public((string)$c['ip_address']) ? 'private' : (empty($c['ip_info']) ? 'pending' : 'done')),
+            'seen_at'    => iso($c['visitor_seen_at'] ?? null),
+            'online'     => !empty($c['visitor_seen_at']) && strtotime($c['visitor_seen_at'] . ' UTC') >= time() - 45,
+            'disposable' => email_is_disposable_cached($c),
+            'blocked'    => [
+                'ip'    => (bool)q("SELECT 1 FROM blocklist WHERE kind = 'ip' AND value = ?", [(string)$c['ip_address']])->fetchColumn(),
+                'email' => !empty($c['visitor_email']) && (bool)q("SELECT 1 FROM blocklist WHERE kind = 'email' AND value = ?", [strtolower((string)$c['visitor_email'])])->fetchColumn(),
+            ],
+        ],
+        'trust'            => visitor_trust($c),
     ];
 }
 
@@ -533,6 +549,43 @@ try {
                 'badge' => push_badge_count($u),
             ]);
             json_ok($r);
+
+        /* ------------------------------------------------------------------
+         * Block list.
+         *   block    conversation_id, ip=1 and/or email=1, reason: stop this visitor (any agent
+         *            on the conversation); the widget disappears for that IP, the email can't chat
+         *   unblock  kind (ip|email), value (admins; also in Settings)
+         * ---------------------------------------------------------------- */
+        case 'block':
+            $c = conversation_for($u, (int)($in['conversation_id'] ?? 0), true);
+            $reason = clean_line($in['reason'] ?? '', 255);
+            $did = [];
+            if (($in['ip'] ?? '') === '1' && $c['ip_address'] && block_add('ip', (string)$c['ip_address'], $u, $reason)) {
+                $did[] = 'IP ' . $c['ip_address'];
+            }
+            if (($in['email'] ?? '') === '1' && $c['visitor_email'] && block_add('email', (string)$c['visitor_email'], $u, $reason)) {
+                $did[] = $c['visitor_email'];
+            }
+            if ($did) {
+                log_event((int)$c['id'], $u, 'blocked', implode(' and ', $did));
+            }
+            json_ok(['blocked' => $did]);
+
+        case 'unblock':
+            if (!is_admin($u)) {
+                json_err('forbidden', 403);
+            }
+            $kind = (string)($in['kind'] ?? '');
+            $value = strtolower(trim((string)($in['value'] ?? '')));
+            if (q('DELETE FROM blocklist WHERE kind = ? AND value = ?', [$kind, $value])->rowCount()) {
+                audit($u, 'unblock', $kind . ':' . $value);
+                $cid = (int)($in['conversation_id'] ?? 0);
+                if ($cid > 0) {
+                    $c = conversation_for($u, $cid, true);
+                    log_event((int)$c['id'], $u, 'unblocked', ($kind === 'ip' ? 'IP ' : '') . $value);
+                }
+            }
+            json_ok();
 
         case 'leave':
             $cid = (int)($in['conversation_id'] ?? 0);

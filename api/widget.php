@@ -7,6 +7,10 @@
  *   POST ?action=poll      key, token, after_id, seen
  *   POST ?action=history   key, token, before_id   (older messages, lazy loading)
  *   POST ?action=identify  key, token, name, email
+ *   POST ?action=track     key, token, info   (journey update, sent with navigator.sendBeacon when a page closes)
+ * send / poll also take `info` (the visitor's journey, see clean_visitor_info()). A new chat
+ * also needs `pass` (from config, at least min_chat_seconds() old), an empty `hp` (trap field)
+ * and, when Cloudflare Turnstile is set up in Settings, `cf` (its token).
  * GET / form-encoded POST only, so browsers never send a CORS pre-flight.
  */
 declare(strict_types=1);
@@ -31,7 +35,7 @@ $action = (string)($_GET['action'] ?? '');
 $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
 $in = $method === 'POST' ? $_POST : $_GET;
 
-if (!in_array($action, ['config', 'send', 'poll', 'history', 'identify'], true)) {
+if (!in_array($action, ['config', 'send', 'poll', 'history', 'identify', 'track'], true)) {
     json_err('unknown_action', 400);
 }
 if ($action === 'config' ? $method !== 'GET' : $method !== 'POST') {
@@ -65,9 +69,18 @@ try {
     $pid = (int)$project['id'];
     $settings = project_widget_settings($project);
 
+    /* ---------- Blocked visitors (Settings → Visitor security) ---------- */
+    if (blocked_reason(client_ip(), null) !== null) {
+        json_err('blocked', 403); // the widget removes itself
+    }
+
     switch ($action) {
         case 'config':
-            json_ok(['config' => public_widget_config($project, project_online($pid))]);
+            json_ok([
+                'config'    => public_widget_config($project, project_online($pid)),
+                'pass'      => make_pass($pid),     // proves this chat box was loaded, and when
+                'turnstile' => turnstile_site_key(), // '' = Cloudflare check not set up
+            ]);
 
         case 'send':
             action_send($project, $settings);
@@ -77,6 +90,7 @@ try {
             if (!$conv) {
                 json_err('not_found', 404);
             }
+            touch_visitor((int)$conv['id'], clean_visitor_info($in['info'] ?? null));
             $after = max(0, (int)($in['after_id'] ?? 0));
             [$msgs, $more] = load_messages((int)$conv['id'], $after, 0, $settings);
             if (!empty($in['seen'])) {
@@ -109,8 +123,19 @@ try {
                 json_err('not_found', 404);
             }
             [$name, $email] = visitor_details($in);
+            if ($email && blocked_reason('', $email) !== null) {
+                json_err('blocked', 403);
+            }
             q('UPDATE conversations SET visitor_name = COALESCE(?, visitor_name), visitor_email = COALESCE(?, visitor_email) WHERE id = ?',
                 [$name, $email, $conv['id']]);
+            json_ok();
+
+        case 'track':
+            $conv = find_conversation($pid, (string)($in['token'] ?? ''));
+            if (!$conv) {
+                json_err('not_found', 404);
+            }
+            touch_visitor((int)$conv['id'], clean_visitor_info($in['info'] ?? null));
             json_ok();
     }
 } catch (Throwable $ex) {
@@ -188,7 +213,14 @@ function action_send(array $project, array $settings): never
     if (mb_strlen($body) > MSG_MAX) {
         json_err('too_long', 422);
     }
+    // Trap field: hidden from people, filled in by form-filling bots.
+    if (trim((string)($in['hp'] ?? '')) !== '') {
+        json_err('rejected', 422);
+    }
     [$name, $email] = visitor_details($in);
+    if ($email && blocked_reason('', $email) !== null) {
+        json_err('blocked', 403);
+    }
     $pageUrl = mb_substr(trim((string)($in['page_url'] ?? '')), 0, 1000) ?: null;
     $referrer = mb_substr(trim((string)($in['referrer'] ?? '')), 0, 1000) ?: null;
     $ip = client_ip();
@@ -225,6 +257,31 @@ function action_send(array $project, array $settings): never
             json_ok(['token' => $dup['visitor_token'], 'online' => $online, 'duplicate' => true, 'message' => visitor_message_out($dup)]);
         }
     }
+    // A new chat must come from a chat box that was really loaded, a few seconds ago at least,
+    // and pass Cloudflare's check when that is set up. (An existing chat already did.)
+    $trust = null;
+    // A visitor whose earlier chat was moved to the Trash already passed these checks.
+    $known = !$conv && preg_match('/^[a-f0-9]{64}$/', (string)($in['token'] ?? ''))
+        && q('SELECT 1 FROM conversations WHERE project_id = ? AND visitor_token = ?', [$pid, (string)$in['token']])->fetchColumn();
+    if (!$conv && !$known) {
+        if (!isset($in['pass']) && time() < (int)setting('pass_grace_until', '0')) {
+            // An older copy of the chat box (from before the pass existed), during the upgrade grace period.
+            $trust = json_encode(['bot' => 'legacy']);
+        } else {
+            $age = pass_age((string)($in['pass'] ?? ''), $pid);
+            if ($age === null) {
+                json_err('bad_pass', 403); // the widget fetches a fresh pass and retries
+            }
+            if ($age < min_chat_seconds()) {
+                json_out(['ok' => false, 'error' => 'too_fast', 'retry_in' => min_chat_seconds() - $age], 429);
+            }
+            $bot = turnstile_verify((string)($in['cf'] ?? ''), $ip);
+            if ($bot === 'failed') {
+                json_err('bot_check_failed', 403);
+            }
+            $trust = json_encode(['bot' => $bot, 'pass_age' => $age]);
+        }
+    }
     $pdo = db();
     $pdo->beginTransaction();
     try {
@@ -251,9 +308,9 @@ function action_send(array $project, array $settings): never
                 json_err('email_required', 422);
             }
             $token = random_hex(32);
-            q('INSERT INTO conversations (project_id, visitor_token, visitor_name, visitor_email, page_url, referrer, ip_address, user_agent, status, last_message_at, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, \'open\', UTC_TIMESTAMP(), UTC_TIMESTAMP())',
-                [$pid, $token, $name, $email, $pageUrl, $referrer, $ip, $ua]);
+            q('INSERT INTO conversations (project_id, visitor_token, visitor_name, visitor_email, page_url, referrer, ip_address, user_agent, status, last_message_at, created_at, trust_json)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, \'open\', UTC_TIMESTAMP(), UTC_TIMESTAMP(), ?)',
+                [$pid, $token, $name, $email, $pageUrl, $referrer, $ip, $ua, $trust]);
             $convId = (int)$pdo->lastInsertId();
         } else {
             $convId = (int)$conv['id'];
@@ -300,8 +357,10 @@ function action_send(array $project, array $settings): never
         throw $ex;
     }
 
-    // Ring the team's phones, after the visitor already has the answer.
+    touch_visitor($convId, clean_visitor_info($in['info'] ?? null));
+    // After the visitor already has the answer: ring the team's phones, look up the IP.
     after_response(fn() => push_visitor_message($convId, $msgId));
+    after_response(fn() => refresh_ip_info($convId));
     $m = q('SELECT * FROM messages WHERE id = ?', [$msgId])->fetch();
     json_ok(['token' => $token, 'online' => $online, 'message' => visitor_message_out($m)]);
 }

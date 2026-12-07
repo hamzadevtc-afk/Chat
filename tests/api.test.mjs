@@ -5,7 +5,7 @@ import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
 import crypto from 'node:crypto';
 import http from 'node:http';
-import { freshInstall, Client, Visitor, sql, one, sleep, writeConfig, startServer, ROOT, PUSH_PORT } from './lib.mjs';
+import { freshInstall, Client, Visitor, sql, one, sleep, writeConfig, startServer, ROOT, PUSH_PORT, FAKE_PORT } from './lib.mjs';
 
 let E, admin, sam, kim, olly, base;
 const ORIGIN = 'https://www.example.test';
@@ -26,7 +26,7 @@ after(() => {
 
 /* ---------------- install + schema ---------------- */
 test('installer ran migrations to the latest schema', () => {
-  assert.equal(one(E.cfg, "SELECT value FROM settings WHERE name='schema_version'").value, '4');
+  assert.equal(one(E.cfg, "SELECT value FROM settings WHERE name='schema_version'").value, '5');
   for (const t of ['conversation_events', 'conversation_viewers', 'audit_log']) {
     assert.equal(sql(E.cfg, `SHOW TABLES LIKE '${t}'`).length, 1, t);
   }
@@ -621,7 +621,7 @@ test('an existing v1 database upgrades itself on the first request, idempotently
     assert.equal(p.json.messages.length, 1, 'system line is no longer shown to the visitor');
     const ev = one(cfg, "SELECT type, actor_name FROM conversation_events WHERE conversation_id=1");
     assert.deepEqual([ev.type, ev.actor_name], ['closed', 'Old Agent']);
-    assert.equal(one(cfg, "SELECT value FROM settings WHERE name='schema_version'").value, '4');
+    assert.equal(one(cfg, "SELECT value FROM settings WHERE name='schema_version'").value, '5');
     assert.equal(+one(cfg, 'SELECT last_visitor_message_id x FROM conversations WHERE id=1').x, 1);
     // run the migration again from scratch: no errors, no duplicate indexes
     sql(cfg, "DELETE FROM settings WHERE name='schema_version'");
@@ -630,3 +630,219 @@ test('an existing v1 database upgrades itself on the first request, idempotently
     assert.deepEqual(srv.errors, []);
   } finally { srv.stop(); }
 });
+
+/* ---------------- visitor authenticity ---------------- */
+let fake, ipCalls = [];
+const IPAPI = {
+  '8.8.4.4': { ip: '8.8.4.4', is_vpn: true, is_proxy: false, is_tor: false, is_datacenter: true, is_mobile: false, is_abuser: false, is_crawler: false,
+    vpn: { service: 'NordVPN' }, company: { name: 'M247 Europe', type: 'hosting' }, asn: { asn: 9009, org: 'M247' },
+    location: { country: 'Netherlands', country_code: 'NL', state: 'North Holland', city: 'Amsterdam', latitude: 52.37, longitude: 4.89, timezone: 'Europe/Amsterdam' } },
+  '1.0.0.1': { ip: '1.0.0.1', company: { name: 'Comcast Cable', type: 'isp' }, asn: { asn: 7922, org: 'Comcast' },
+    location: { country: 'United States', country_code: 'US', state: 'Texas', city: 'Austin', timezone: 'America/Chicago' } },
+};
+test('visitor checks: setup fake ipapi.is and Cloudflare', async () => {
+  fake = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', c => chunks.push(c));
+    req.on('end', () => {
+      const u = new URL(req.url, 'http://x');
+      let out;
+      if (u.pathname.startsWith('/ipapi')) { ipCalls.push(u.searchParams.get('q')); out = IPAPI[u.searchParams.get('q')] || { ip: u.searchParams.get('q') }; }
+      else { const f = new URLSearchParams(Buffer.concat(chunks).toString()); out = { success: f.get('secret') === 'sekret' && f.get('response') === 'good' }; }
+      res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify(out));
+    });
+  });
+  await new Promise(r => fake.listen(FAKE_PORT, '127.0.0.1', r));
+});
+
+test('a new chat needs a real pass from the chat box, and an empty trap field', async () => {
+  const v = new Visitor(base, E.keys.Alpha, ORIGIN, '10.9.1.1');
+  const cfg = await v.call('config');
+  assert.match(cfg.json.pass, /^\d+\.\d+\.[a-f0-9]{12}\.[a-f0-9]{32}$/);
+  assert.equal(cfg.json.turnstile, '');
+  assert.equal((await v.send('hi', { pass: '' })).json.error, 'bad_pass');
+  // An older chat box sends no pass at all: accepted only during the upgrade grace period.
+  sql(E.cfg, "UPDATE settings SET value = '0' WHERE name = 'pass_grace_until'");
+  const legacy = await v.call('send', { body: 'old widget', client_id: 'legacy00001' });
+  assert.equal(legacy.json.error, 'bad_pass');
+  sql(E.cfg, `UPDATE settings SET value = '${Math.floor(Date.now() / 1000) + 3600}' WHERE name = 'pass_grace_until'`);
+  const lv = new Visitor(base, E.keys.Alpha, ORIGIN, '10.9.1.2');
+  const ok1 = await lv.call('send', { body: 'old widget', client_id: 'legacy00002' });
+  assert.equal(ok1.status, 200);
+  const lc = +one(E.cfg, `SELECT id FROM conversations WHERE visitor_token='${ok1.json.token}'`).id;
+  assert.ok((await sam.api('messages', { conversation_id: lc })).json.conversation.trust.reasons.some(r => /older copy/.test(r.text)));
+  sql(E.cfg, "UPDATE settings SET value = '0' WHERE name = 'pass_grace_until'");
+  const [pid, ts, n] = cfg.json.pass.split('.');
+  assert.equal((await v.send('hi', { pass: `${pid}.${ts - 100}.${n}.${'0'.repeat(32)}` })).json.error, 'bad_pass', 'forged');
+  const other = await new Visitor(base, E.keys.Beta, 'https://beta.example.test', '10.9.1.1').call('config');
+  assert.equal((await v.send('hi', { pass: other.json.pass })).json.error, 'bad_pass', 'pass of another website');
+  assert.equal((await v.send('hi', { hp: 'http://spam.test' })).status, 422);
+  assert.equal(+one(E.cfg, "SELECT COUNT(*) n FROM conversations WHERE ip_address='10.9.1.1'").n, 0);
+  const ok = await v.send('hi');
+  assert.equal(ok.status, 200);
+  assert.equal((await v.send('second message needs no pass', { pass: '' })).status, 200);
+});
+
+test('Cloudflare check: config shares the site key; bad tokens are refused', async () => {
+  sql(E.cfg, "INSERT INTO settings (name, value) VALUES ('turnstile_site_key', '1x00000000000000000000AA'), ('turnstile_secret', 'sekret') ON DUPLICATE KEY UPDATE value = VALUES(value)");
+  try {
+    const v = new Visitor(base, E.keys.Alpha, ORIGIN, '10.9.0.2');
+    assert.equal((await v.call('config')).json.turnstile, '1x00000000000000000000AA');
+    assert.equal((await v.send('hi')).json.error, 'bot_check_failed', 'no token');
+    assert.equal((await v.send('hi', { cf: 'bad' })).json.error, 'bot_check_failed');
+    const r = await v.send('hi', { cf: 'good' });
+    assert.equal(r.status, 200);
+    const t = JSON.parse(one(E.cfg, `SELECT trust_json t FROM conversations WHERE visitor_token='${v.token}'`).t);
+    assert.equal(t.bot, 'passed');
+    const cid = +one(E.cfg, `SELECT id FROM conversations WHERE visitor_token='${v.token}'`).id;
+    const c = (await admin.api('messages', { conversation_id: cid })).json.conversation;
+    assert.ok(c.trust.reasons.some(x => x.good && /bot check/.test(x.text)));
+  } finally {
+    sql(E.cfg, "DELETE FROM settings WHERE name IN ('turnstile_site_key', 'turnstile_secret')");
+  }
+});
+
+const journey = (extra = {}) => JSON.stringify({
+  visits: 3, first: Date.now() - 86400000 * 5, total_time: 1500, total_pages: 14,
+  session: { start: Date.now() - 600000, ref: 'https://www.google.com/', land: 'https://www.example.test/pricing?utm_source=news',
+    utm: { source: 'news', medium: 'email', evil: 'x' }, pages: [
+      { u: 'https://www.example.test/pricing#top', t: 'Pricing', at: Date.now() - 600000, s: 125 },
+      { u: 'https://www.example.test/contact', t: 'Contact <b>us</b>', at: Date.now() - 60000, s: 40 },
+      { u: 'javascript:alert(1)', t: 'x', at: 0, s: 1 }] },
+  prev: [{ start: Date.now() - 86400000, ref: '', land: 'https://www.example.test/', pages: 4, s: 300 }],
+  device: { sw: 390, sh: 844, vw: 390, vh: 700, dpr: 3, lang: 'en-US', langs: 'en-US, en', tz: 'America/New_York', tzo: -300, touch: true, platform: 'iOS', model: '', mobile: true },
+  ...extra,
+});
+
+test('journey, location and VPN show in the visitor panel', async () => {
+  ipCalls = [];
+  const v = new Visitor(base, E.keys.Alpha, ORIGIN, '8.8.4.4');
+  assert.equal((await v.send('hello', { info: journey() })).status, 200);
+  const cid = +one(E.cfg, `SELECT id FROM conversations WHERE visitor_token='${v.token}'`).id;
+  let c;
+  for (let i = 0; i < 20; i++) { c = (await sam.api('messages', { conversation_id: cid })).json.conversation; if (c.visitor.ip) break; await sleep(100); }
+  const vi = c.visitor.info;
+  assert.equal(vi.visits, 3);
+  assert.equal(vi.session.pages.length, 2, 'unsafe URL dropped');
+  assert.equal(vi.session.pages[0].u, 'https://www.example.test/pricing', 'fragment dropped');
+  assert.equal(vi.session.ref, 'https://www.google.com/');
+  assert.deepEqual(vi.session.utm, { source: 'news', medium: 'email' });
+  assert.equal(vi.device.tz, 'America/New_York');
+  assert.equal(c.visitor.online, true);
+  assert.equal(c.visitor.ip.city, 'Amsterdam');
+  assert.equal(c.visitor.ip.cc, 'NL');
+  assert.equal(c.visitor.ip.vpn, true);
+  assert.equal(c.visitor.ip.vpn_service, 'NordVPN');
+  assert.equal(c.trust.level, 'warn');
+  const texts = c.trust.reasons.map(r => r.text).join(' | ');
+  assert.match(texts, /VPN \(NordVPN\)/);
+  assert.match(texts, /America\/New_York.*Europe\/Amsterdam/);
+  assert.match(texts, /Returning visitor/);
+  assert.deepEqual(ipCalls, ['8.8.4.4']);
+
+  // poll / track keep it current; bad input is ignored, not stored
+  await v.poll({ info: journey({ total_time: 1600 }) });
+  assert.equal(JSON.parse(one(E.cfg, `SELECT visitor_info i FROM conversations WHERE id=${cid}`).i).total_time, 1600);
+  assert.equal((await v.call('track', { token: v.token, info: journey({ total_time: 1700 }) })).status, 200);
+  assert.equal(JSON.parse(one(E.cfg, `SELECT visitor_info i FROM conversations WHERE id=${cid}`).i).total_time, 1700);
+  await v.call('track', { token: v.token, info: '{not json' });
+  await v.call('track', { token: v.token, info: 'x'.repeat(30000) });
+  assert.equal(JSON.parse(one(E.cfg, `SELECT visitor_info i FROM conversations WHERE id=${cid}`).i).total_time, 1700);
+  assert.equal((await v.call('track', { token: 'f'.repeat(64), info: journey() })).status, 404);
+
+  // a second chat from the same IP uses the cached look-up
+  await new Visitor(base, E.keys.Alpha, ORIGIN, '8.8.4.4').send('again');
+  await sleep(200);
+  assert.deepEqual(ipCalls, ['8.8.4.4']);
+});
+
+test('keyless look-up: home ISP with matching timezone looks genuine', async () => {
+  const v = new Visitor(base, E.keys.Alpha, ORIGIN, '1.0.0.1');
+  await v.send('hi', { info: journey({ device: { tz: 'America/Chicago' } }) });
+  const cid = +one(E.cfg, `SELECT id FROM conversations WHERE visitor_token='${v.token}'`).id;
+  let c;
+  for (let i = 0; i < 20; i++) { c = (await sam.api('messages', { conversation_id: cid })).json.conversation; if (c.visitor.ip) break; await sleep(100); }
+  assert.equal(c.visitor.ip.full, false);
+  assert.equal(c.visitor.ip.vpn, null);
+  assert.equal(c.visitor.ip.hosting_guess, false);
+  assert.equal(c.trust.level, 'ok');
+  assert.ok(!c.trust.reasons.some(r => /Started chatting/.test(r.text)), 'they read pages first, so a quick first message is fine');
+  assert.ok(c.trust.reasons.some(r => r.good && /timezone matches/.test(r.text)));
+});
+
+test('location look-up can be turned off; private IPs are never sent', async () => {
+  ipCalls = [];
+  await new Visitor(base, E.keys.Alpha, ORIGIN, '10.9.0.9').send('hi');
+  sql(E.cfg, "INSERT INTO settings (name, value) VALUES ('ip_lookup', '0') ON DUPLICATE KEY UPDATE value = '0'");
+  await new Visitor(base, E.keys.Alpha, ORIGIN, '9.9.9.9').send('hi');
+  await sleep(300);
+  sql(E.cfg, "DELETE FROM settings WHERE name = 'ip_lookup'");
+  assert.deepEqual(ipCalls, []);
+});
+
+test('disposable email is flagged', async () => {
+  const v = new Visitor(base, E.keys.Alpha, ORIGIN, '10.9.0.3');
+  await v.send('hi', { email: 'someone@sub.mailinator.com' });
+  const cid = +one(E.cfg, `SELECT id FROM conversations WHERE visitor_token='${v.token}'`).id;
+  const c = (await sam.api('messages', { conversation_id: cid })).json.conversation;
+  assert.equal(c.visitor.disposable, true);
+  assert.equal(c.visitor.lookup, 'private');
+  assert.ok(c.trust.reasons.some(r => r.text === 'Started chatting 0 s after opening the website'), 'no pages read, chatted at once');
+  assert.ok(c.trust.reasons.some(r => /disposable/.test(r.text)));
+  assert.equal(c.trust.level, 'warn');
+});
+
+test('block and unblock a visitor by IP and email', async () => {
+  const v = new Visitor(base, E.keys.Alpha, ORIGIN, '10.9.0.4');
+  await v.send('spam', { email: 'Spammer@Example.test' });
+  const cid = +one(E.cfg, `SELECT id FROM conversations WHERE visitor_token='${v.token}'`).id;
+  assert.equal((await olly.api('block', { conversation_id: cid, ip: '1' }, 'POST')).status, 404, 'agent without access');
+  assert.equal((await sam.req('/admin/api.php?action=block', { method: 'POST', form: { conversation_id: cid, ip: '1' } })).status, 403, 'CSRF');
+  const r = await sam.api('block', { conversation_id: cid, ip: '1', email: '1', reason: 'spam' }, 'POST');
+  assert.deepEqual(r.json.blocked, ['IP 10.9.0.4', 'spammer@example.test']);
+  const c = (await sam.api('messages', { conversation_id: cid })).json.conversation;
+  assert.deepEqual(c.visitor.blocked, { ip: true, email: true });
+  assert.ok((await sam.api('messages', { conversation_id: cid })).json.events.some(e => e.type === 'blocked'));
+  assert.equal((await v.call('config')).json.error, 'blocked', 'chat box hidden for the IP');
+  assert.equal((await v.send('more')).status, 403);
+  const other = new Visitor(base, E.keys.Alpha, ORIGIN, '10.9.0.5');
+  assert.equal((await other.send('hi', { email: 'spammer@example.test' })).json.error, 'blocked');
+  assert.equal(+one(E.cfg, "SELECT COUNT(*) n FROM audit_log WHERE action='block'").n, 2);
+
+  assert.equal((await sam.api('unblock', { kind: 'ip', value: '10.9.0.4' }, 'POST')).status, 403, 'admins only');
+  assert.equal((await admin.api('unblock', { kind: 'ip', value: '10.9.0.4', conversation_id: cid }, 'POST')).status, 200);
+  assert.equal((await admin.api('unblock', { kind: 'email', value: 'SPAMMER@example.test' }, 'POST')).status, 200);
+  assert.equal((await v.call('config')).status, 200);
+  assert.equal((await other.send('hi', { email: 'spammer@example.test' })).status, 200);
+});
+
+test('Settings: save Cloudflare and ipapi keys; block from the list', async () => {
+  const page = await admin.page('/admin/settings.php');
+  assert.match(page.text, /Visitor security/);
+  const csrf = page.text.match(/name="_csrf" value="([^"]+)"/)[1];
+  const post = form => admin.req('/admin/settings.php', { method: 'POST', form: { _csrf: csrf, ...form } });
+  await post({ do: 'security', turnstile_site_key: '0x4AAAAAAAtest', turnstile_secret: '', ip_lookup: '1' });
+  assert.equal(+one(E.cfg, "SELECT COUNT(*) n FROM settings WHERE name='turnstile_site_key' AND value<>''").n, 0, 'needs both keys');
+  await post({ do: 'security', turnstile_site_key: '0x4AAAAAAAtest', turnstile_secret: 's3cret', ip_lookup: '1', ipapi_key: 'k123' });
+  assert.equal(one(E.cfg, "SELECT value FROM settings WHERE name='turnstile_secret'").value, 's3cret');
+  assert.equal(one(E.cfg, "SELECT value FROM settings WHERE name='ipapi_key'").value, 'k123');
+  const again = await admin.page('/admin/settings.php');
+  assert.doesNotMatch(again.text, /s3cret|k123/, 'secrets are never shown back');
+  await post({ do: 'security', turnstile_site_key: '0x4AAAAAAAtest', turnstile_secret: '', ip_lookup: '1' });
+  assert.equal(one(E.cfg, "SELECT value FROM settings WHERE name='turnstile_secret'").value, 's3cret', 'blank keeps the saved secret');
+  await post({ do: 'security', turnstile_off: '1', ipapi_key_clear: '1' });
+  assert.equal(one(E.cfg, "SELECT value FROM settings WHERE name='turnstile_site_key'").value, '');
+  assert.equal(one(E.cfg, "SELECT value FROM settings WHERE name='ip_lookup'").value, '0');
+  sql(E.cfg, "DELETE FROM settings WHERE name='ip_lookup'");
+  await post({ do: 'block', kind: 'ip', value: 'not an ip' });
+  await post({ do: 'block', kind: 'ip', value: '10.9.0.77', reason: 'abuse' });
+  assert.equal(+one(E.cfg, "SELECT COUNT(*) n FROM blocklist WHERE kind='ip'").n, 1);
+  const id = one(E.cfg, "SELECT id FROM blocklist WHERE value='10.9.0.77'").id;
+  assert.equal((await new Visitor(base, E.keys.Alpha, ORIGIN, '10.9.0.77').call('config')).status, 403);
+  await post({ do: 'unblock', id });
+  assert.equal(+one(E.cfg, "SELECT COUNT(*) n FROM blocklist").n, 0);
+  const sp = await sam.req('/admin/settings.php');
+  assert.notEqual(sp.status, 200, 'agents cannot open Settings');
+});
+
+test('visitor checks: teardown', () => { fake.close(); });

@@ -8,7 +8,7 @@
  */
 declare(strict_types=1);
 
-const SCHEMA_VERSION = 4;
+const SCHEMA_VERSION = 5;
 
 /**
  * Called on every request: one primary-key lookup. (No file cache: a cached
@@ -81,6 +81,10 @@ function migrate(): void
         if ($v < 4) {
             migrate_v4();
             q("INSERT INTO settings (name, value) VALUES ('schema_version', '4') ON DUPLICATE KEY UPDATE value = '4'");
+        }
+        if ($v < 5) {
+            migrate_v5();
+            q("INSERT INTO settings (name, value) VALUES ('schema_version', '5') ON DUPLICATE KEY UPDATE value = '5'");
         }
     } finally {
         $pdo->query("SELECT RELEASE_LOCK('lc_migrate')");
@@ -217,4 +221,38 @@ function migrate_v4(): void
         KEY idx_user (user_id),
         FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
+}
+
+/** v5: visitor details (journey, IP facts, bot-check result), block list, IP lookup cache. */
+function migrate_v5(): void
+{
+    foreach ([
+        'visitor_info'    => 'visitor_info MEDIUMTEXT NULL',
+        'visitor_seen_at' => 'visitor_seen_at DATETIME NULL',
+        'ip_info'         => 'ip_info TEXT NULL',
+        'trust_json'      => 'trust_json TEXT NULL',
+    ] as $col => $ddl) {
+        if (!column_exists('conversations', $col)) {
+            db()->exec("ALTER TABLE conversations ADD COLUMN $ddl");
+        }
+    }
+    db()->exec("CREATE TABLE IF NOT EXISTS blocklist (
+        id              INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+        kind            ENUM('ip','email') NOT NULL,
+        value           VARCHAR(190) NOT NULL,
+        reason          VARCHAR(255) NULL,
+        created_by      INT UNSIGNED NULL,
+        created_by_name VARCHAR(100) NULL,
+        created_at      DATETIME NOT NULL,
+        UNIQUE KEY uq_block (kind, value)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
+    db()->exec("CREATE TABLE IF NOT EXISTS ip_cache (
+        ip         VARCHAR(45) NOT NULL PRIMARY KEY,
+        data       TEXT NOT NULL,
+        fetched_at DATETIME NOT NULL,
+        KEY idx_fetched (fetched_at)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
+    // Websites and caches may serve the previous chat box (without the pass) for a while after
+    // an upgrade: accept its chats for 3 days, marked in the visitor panel, so no lead is lost.
+    db()->prepare("INSERT IGNORE INTO settings (name, value) VALUES ('pass_grace_until', ?)")->execute([(string)(time() + 3 * 86400)]);
 }

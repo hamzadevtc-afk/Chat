@@ -11,10 +11,11 @@ everything about each project's widget customisable from the dashboard.
 
 | Area | Features |
 |---|---|
-| Widget (`widget.js`) | Vanilla JS in a Shadow DOM (theme/Elementor CSS can't leak in or out), ~23 KB minified (~9 KB gzip), no dependencies. Floating launcher with an entrance animation, **welcome bubble** ("Hi there! 👋 …", delay, once per session/day/week, closable, optional on phones), online/away states, pre-chat form (off / optional / required), **Sent / Seen** status, agent "typing…", **load earlier messages**, offline strip and **automatic retry without duplicates** (each message has a client id), full-screen on phones, 44 px touch targets, reduced-motion support. History comes from the server, so it survives reloads and devices. |
+| Widget (`widget.js`) | Vanilla JS in a Shadow DOM (theme/Elementor CSS can't leak in or out), ~33 KB minified (~12 KB gzip), no dependencies. Floating launcher with an entrance animation, **welcome bubble** ("Hi there! 👋 …", delay, once per session/day/week, closable, optional on phones), online/away states, pre-chat form (off / optional / required), **Sent / Seen** status, agent "typing…", **load earlier messages**, offline strip and **automatic retry without duplicates** (each message has a client id), full-screen on phones, 44 px touch targets, reduced-motion support. History comes from the server, so it survives reloads and devices. |
 | Dashboard (`/admin`) | **Installable phone app** (Add to Home Screen) with **lock-screen push notifications** and an unread badge on the icon. Projects home; inbox with Open / Mine / Unassigned / Closed / All / **Trash** (admins), search, keyed live list (no refresh). Conversation view with **activity timeline** (opened, left, replied, assigned, closed, deleted… with names and times, never shown to visitors), **"X is viewing / typing"**, assignment with conflict protection ("Kim replied while you were typing", "Sam is handling this"), drafts, lazy history, connection indicator. **Notifications:** one alert per agent across all tabs, in-app toast, synthesised sound (3 tones, volume, test, "enable sound" bar when the browser blocks autoplay), desktop notifications, vibration on phones only; preferences saved per user on the server. **Safe delete:** confirmation dialog → Trash with **Undo**, restore, admin-only permanent delete that needs "DELETE" typed, retention (7/30/90/365 days or forever), audit log in Settings. Team, my account, branding. Responsive from 320 px to 1920 px. |
 | Per-project customisation | **Texts:** header title and subtitle, online/away labels, welcome, away, notice bar, input placeholder, form title, launcher label. **Colours:** brand, optional gradient, text on brand, panel background/text, agent bubble background/text, online/away dots, badge, plus 6 one-click presets (incl. dark). **Layout:** left/right, offsets, panel size, corner radius, launcher size, launcher icon (4 built-in or your own image), z-index. **Branding:** header logo/avatar, font (system, inherit the site's font, or any font name), agent name shown to visitors (own name / one shared name / none). **Behaviour:** visitor details, reply sound. **Advanced:** custom CSS scoped to the widget. |
 | New projects | *Copy design from another project* fills every option in one click. A live preview updates as you type (online and away states). |
+| Real person or bot? | Every new chat needs a **signed pass** from a chat box that was really loaded (at least 3 s earlier), and a **hidden trap field** that only robots fill in. Optional **Cloudflare Turnstile** (invisible, free) in Settings. Each chat's **visitor panel** shows a verdict with reasons, and: on the website now / last seen, the page being read, **location** with flag, local time and map, **internet provider, VPN / proxy / Tor / data-centre** (exact with a free ipapi.is key, otherwise guessed), timezone mismatch, **how they found you** (Google, social, ads, UTM campaign, landing page), **every page read with time spent**, time on site this visit and in total, earlier visits, browser, system, screen, language, and **throwaway-email detection**. **Block** an IP or email in one click (unblock in Settings). |
 | Security | PDO prepared statements, `textContent` rendering, CSRF on every form and POST, server-side role/project checks, `password_hash`, session hardening (HttpOnly/Secure/SameSite=Lax, 8 h idle), login lockout (5 fails per account / 15 min, 20 per IP), clickjacking headers, POST-only logout, allowed-domain check, rate limits (20 msgs/min per chat, 5 new chats/hour per IP per project). |
 
 ## Install on Hostinger
@@ -52,6 +53,15 @@ Every new visitor message then rings the phone and shows on the lock screen like
 **On a computer**, turn notifications on too (bell menu → **Turn on**). Browsers mute a web page's own sounds after every page load until you click it, and no website can change that. System notifications are not affected: Windows/macOS shows the pop-up and plays the sound on any page, with the tab in the background, or with the tab closed while the browser is running. The pop-up stays on screen until you click or close it. In the open dashboard, **Keep ringing until read** (bell menu, on by default) repeats the alert every 30 s until you open the chat, for up to 10 minutes.
 
 Each team member turns it on on each of their own devices. Nobody is notified for a chat they have open on screen, and **Only my chats** (bell menu) limits alerts to chats assigned to you or unassigned. Logging out on a device stops its notifications. The server needs PHP's `openssl` and `curl` extensions (on by default at Hostinger). Its push keys are created automatically on first use.
+
+## Visitor security (real person or bot?)
+
+Works out of the box. Two optional, free extras in **Settings → Visitor security**:
+
+- **Cloudflare Turnstile**: in the Cloudflare dashboard open *Turnstile → Add widget*, add your websites' domains, choose *Invisible* (or *Managed*), and paste the site key and secret key. Robots then can't start a chat; real people normally see nothing.
+- **ipapi.is key**: sign up free at ipapi.is (1,000 look-ups a day) and paste the key to get exact VPN, proxy, Tor and data-centre flags. Without it you still get location and provider, and VPNs are guessed from the provider's name and a timezone check.
+
+Privacy: chatting visitors' IP addresses are sent to ipapi.is (turn it off in Settings if you prefer), and the pages a visitor read are stored only once they start a chat. Add both to your privacy policy.
 
 ## Upgrading an existing install
 
@@ -99,9 +109,9 @@ npx terser widget.js -c -m --comments '/^!/' --format ascii_only=true -o widget.
 
 ```
 widget.js / widget.min.js   the embeddable chat box (source / minified)
-api/widget.php              public Widget API: config, send, poll, history, identify
+api/widget.php              public Widget API: config, send, poll, history, identify, track
 admin/                      dashboard pages + api.php (AJAX) + assets/, manifest.php + sw.js (phone app, notifications)
-includes/                   bootstrap, db, auth, helpers, chat (presence/events/audit), push (Web Push), migrate, layout, icons, schema (blocked from the web)
+includes/                   bootstrap, db, auth, helpers, chat (presence/events/audit), push (Web Push), visitor (bot checks, IP look-up, journey, trust; disposable-domains.txt), migrate, layout, icons, schema (blocked from the web)
 docs/                       API reference (API.md), audit rounds and final report
 tests/                      automated tests (blocked from the web; not needed on the server)
 logs/                       PHP error log (blocked from the web)

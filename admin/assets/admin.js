@@ -145,6 +145,65 @@
     var o = /iPhone|iPad/.test(ua) ? 'iOS' : /Android/.test(ua) ? 'Android' : /Windows/.test(ua) ? 'Windows' : /Mac OS X/.test(ua) ? 'macOS' : /Linux/.test(ua) ? 'Linux' : '';
     return b + (o ? ' on ' + o : '');
   }
+  /* ---------- visitor panel helpers ---------- */
+  function dur(sec) {
+    sec = Math.round(+sec || 0);
+    if (sec < 60) return sec + ' s';
+    var m = Math.floor(sec / 60), h = Math.floor(m / 60);
+    if (h) return h + ' h ' + (m % 60) + ' min';
+    return m + ' min' + (sec % 60 ? ' ' + (sec % 60) + ' s' : '');
+  }
+  function ago(iso) {
+    var s = (Date.now() - new Date(iso)) / 1000;
+    if (s < 60) return 'just now';
+    if (s < 3600) return Math.floor(s / 60) + ' min ago';
+    if (s < 86400) return Math.floor(s / 3600) + ' h ago';
+    return fullTime(iso);
+  }
+  function flag(cc) {
+    if (!/^[A-Z]{2}$/.test(cc || '')) return '';
+    return String.fromCodePoint(0x1F1E6 + cc.charCodeAt(0) - 65, 0x1F1E6 + cc.charCodeAt(1) - 65);
+  }
+  function uniq(x, i, a) { return a.indexOf(x) === i; }
+  function path(u) { try { var x = new URL(u); return (x.pathname + x.search) || '/'; } catch (e) { return u || ''; } }
+  function short(u) { try { var x = new URL(u); return x.host.replace(/^www\./, '') + (x.pathname !== '/' ? x.pathname : ''); } catch (e) { return u; } }
+  var SOURCES = [
+    [/(^|\.)google\./, 'Google search'], [/(^|\.)bing\.com$/, 'Bing search'], [/duckduckgo\.com$/, 'DuckDuckGo search'],
+    [/(^|\.)yahoo\./, 'Yahoo search'], [/yandex\./, 'Yandex search'], [/baidu\.com$/, 'Baidu search'], [/ecosia\.org$/, 'Ecosia search'],
+    [/(^|\.)(facebook\.com|fb\.com|fb\.me)$/, 'Facebook'], [/instagram\.com$/, 'Instagram'], [/^(t\.co|x\.com|twitter\.com)$/, 'X (Twitter)'],
+    [/linkedin\.com$|^lnkd\.in$/, 'LinkedIn'], [/youtube\.com$|^youtu\.be$/, 'YouTube'], [/reddit\.com$/, 'Reddit'], [/pinterest\./, 'Pinterest'],
+    [/tiktok\.com$/, 'TikTok'], [/whatsapp\.com$/, 'WhatsApp'], [/(chatgpt\.com|openai\.com)$/, 'ChatGPT'], [/perplexity\.ai$/, 'Perplexity'],
+    [/gemini\.google\.com$/, 'Gemini'], [/copilot\.microsoft\.com$/, 'Copilot'], [/(mail\.|outlook\.)/, 'Email']
+  ];
+  function sourceName(ref, utm) {
+    if (utm && utm.source) return utm.source + (utm.medium ? ' (' + utm.medium + ')' : '');
+    if (!ref) return 'Direct — typed the address, a bookmark or an app';
+    var host = ''; try { host = new URL(ref).host.replace(/^www\./, ''); } catch (e) { return ref; }
+    if (/gemini\.google\.com$/.test(host)) return 'Gemini';
+    for (var i = 0; i < SOURCES.length; i++) if (SOURCES[i][0].test(host)) return SOURCES[i][1];
+    return host;
+  }
+  function parseUA(ua) {
+    ua = ua || '';
+    var m, b = '', o = '', t = '';
+    if ((m = ua.match(/Edg(?:A|iOS)?\/([\d]+)/))) b = 'Edge ' + m[1];
+    else if ((m = ua.match(/(?:OPR|Opera)\/([\d]+)/))) b = 'Opera ' + m[1];
+    else if ((m = ua.match(/SamsungBrowser\/([\d]+)/))) b = 'Samsung Internet ' + m[1];
+    else if ((m = ua.match(/(?:Chrome|CriOS)\/([\d]+)/))) b = 'Chrome ' + m[1];
+    else if ((m = ua.match(/(?:Firefox|FxiOS)\/([\d]+)/))) b = 'Firefox ' + m[1];
+    else if ((m = ua.match(/Version\/([\d.]+).*Safari/))) b = 'Safari ' + m[1];
+    else if (/Safari\//.test(ua)) b = 'Safari';
+    if (/FBAN|FBAV|Instagram|Line\//.test(ua)) b += ' (in-app browser)';
+    if ((m = ua.match(/(iPhone|iPad|iPod).*? OS ([\d_]+)/))) { o = 'iOS ' + m[2].replace(/_/g, '.'); t = m[1]; }
+    else if ((m = ua.match(/Android ([\d.]+)/))) { o = 'Android ' + m[1]; t = /Mobile/.test(ua) ? 'Phone' : 'Tablet'; }
+    else if (/Windows NT 10/.test(ua)) { o = 'Windows 10 / 11'; t = 'Computer'; }
+    else if ((m = ua.match(/Windows NT ([\d.]+)/))) { o = 'Windows (NT ' + m[1] + ')'; t = 'Computer'; }
+    else if ((m = ua.match(/Mac OS X ([\d_]+)/))) { o = 'macOS ' + m[1].replace(/_/g, '.'); t = 'Mac'; }
+    else if (/CrOS/.test(ua)) { o = 'ChromeOS'; t = 'Chromebook'; }
+    else if (/Linux/.test(ua)) { o = 'Linux'; t = 'Computer'; }
+    if (/bot|crawl|spider|headless/i.test(ua)) t = 'Robot (says so itself)';
+    return { browser: b || (ua ? 'Unknown' : ''), os: o, type: t };
+  }
   function copyText(text) {
     if (navigator.clipboard && window.isSecureContext) return navigator.clipboard.writeText(text);
     var ta = el('textarea', '', null, document.body);
@@ -1148,26 +1207,184 @@
       V.banner.hidden = false;
     }
 
+    /* ---------- visitor details panel ---------- */
+    var infoSig = '', infoOpen = {};
     function renderInfo(c) {
+      var v = c.visitor || {}, info = v.info || null, ip = v.ip || null, tr = c.trust || { level: 'ok', reasons: [] };
+      // The panel is redrawn on every poll only when something in it changed; scroll and open sections stay.
+      var sig = JSON.stringify([c.id, c.visitor_name, c.visitor_email, c.status, v, tr, Math.floor(Date.now() / 30000)]);
+      if (sig === infoSig && V.info.firstChild) return;
+      infoSig = sig;
+      var keepScroll = V.info.scrollTop;
       V.info.textContent = '';
       var x = btn('', 'ghost sm vp-close', 'x', V.info, 'Close details');
       x.onclick = function () { V.info.classList.remove('open'); };
-      el('h3', '', 'Visitor', V.info);
-      var dl = el('dl', '', null, V.info);
-      function row(label, value, link) {
+
+      // Who + verdict
+      var top = el('div', 'vp-top', null, V.info);
+      el('div', 'vp-name', c.visitor_name || 'Visitor #' + c.id, top);
+      if (c.visitor_email) {
+        var em = el('div', 'vp-sub', c.visitor_email, top);
+        if (v.disposable) el('span', 'tag warn', 'throwaway email', em);
+      }
+      var live = el('div', 'vp-live' + (v.online ? ' on' : ''), null, top);
+      el('i', '', null, live);
+      el('span', '', v.online ? 'On the website now' : v.seen_at ? 'Last seen ' + ago(v.seen_at) : 'Not seen since the chat started', live);
+
+      var LV = { ok: ['Looks like a real person', 'ok'], warn: ['Worth a second look', 'warn'], bad: ['Likely fake or a robot', 'bad'] }[tr.level] || ['', 'ok'];
+      var vd = el('div', 'verdict ' + LV[1], null, V.info);
+      el('strong', '', LV[0], vd);
+      var ul = el('ul', '', null, vd);
+      tr.reasons.forEach(function (r) { el('li', r.good ? 'good' : 'bad', r.text, ul); });
+      if (!tr.reasons.length) el('li', 'muted', 'No warning signs found yet.', ul);
+      if (v.blocked && (v.blocked.ip || v.blocked.email)) el('div', 'tag bad', 'Blocked' + (v.blocked.ip ? ' (IP)' : '') + (v.blocked.email ? ' (email)' : ''), vd);
+
+      function section(key, title, open) {
+        var d = el('details', 'vp-sec', null, V.info);
+        d.open = key in infoOpen ? infoOpen[key] : open !== false;
+        d.ontoggle = function () { infoOpen[key] = d.open; };
+        el('summary', '', title, d);
+        return el('dl', '', null, d);
+      }
+      function row(dl, label, value, href) {
+        if (value == null || value === '') return null;
         el('dt', '', label, dl);
         var dd = el('dd', '', null, dl);
-        if (value && link) { var a = el('a', '', value, dd); a.href = value; a.target = '_blank'; a.rel = 'noopener noreferrer'; }
-        else dd.textContent = value || '—';
+        if (href) { var a = el('a', '', value, dd); a.href = href; a.target = '_blank'; a.rel = 'noopener noreferrer'; }
+        else if (value instanceof Node) dd.appendChild(value);
+        else dd.textContent = value;
+        return dd;
       }
-      row('Name', c.visitor_name);
-      row('Email', c.visitor_email);
-      row('Page', c.page_url, /^https?:/i.test(c.page_url || ''));
-      row('Referrer', c.referrer, /^https?:/i.test(c.referrer || ''));
-      row('Browser', browserName(c.user_agent));
-      row('IP', c.ip_address);
-      row('First seen', c.created_at ? fullTime(c.created_at) : '');
-      row('Conversation', '#' + c.id);
+      var sess = info && info.session, pages = sess ? sess.pages || [] : [];
+
+      // Right now
+      if (pages.length) {
+        var dl0 = section('now', 'Right now');
+        var last = pages[pages.length - 1];
+        row(dl0, v.online ? 'Reading' : 'Last page', last.t || path(last.u), last.u);
+        row(dl0, 'Time on that page', dur(last.s));
+      }
+
+      // Location & network
+      var dl1 = section('loc', 'Location & network');
+      if (ip && (ip.country || ip.city)) {
+        row(dl1, 'Location', (flag(ip.cc) + ' ' + [ip.city, ip.region, ip.country].filter(Boolean).filter(uniq).join(', ')).trim());
+        var tz = ip.tz || (info && info.device && info.device.tz);
+        if (tz) { try { row(dl1, 'Their local time', new Date().toLocaleTimeString([], { timeZone: tz, hour: 'numeric', minute: '2-digit' }) + ' (' + tz + ')'); } catch (e) {} }
+        if (ip.lat != null && ip.lon != null) row(dl1, 'Map', 'Open in Google Maps (approximate)', 'https://www.google.com/maps?q=' + ip.lat + ',' + ip.lon);
+      } else row(dl1, 'Location', { off: 'Look-up is turned off in Settings', private: 'Private or local network address — no location', pending: 'Looking up…' }[v.lookup] || 'Unknown');
+      if (ip) {
+        row(dl1, 'Internet provider', [ip.org, ip.org_type ? '(' + ip.org_type + ')' : ''].filter(Boolean).join(' '));
+        row(dl1, 'Network', ip.asn);
+        var conn = [];
+        if (ip.full) {
+          if (ip.tor) conn.push('Tor');
+          if (ip.vpn) conn.push('VPN' + (ip.vpn_service ? ' (' + ip.vpn_service + ')' : ''));
+          if (ip.proxy) conn.push('Proxy');
+          if (ip.datacenter) conn.push('Data centre / server');
+          row(dl1, 'VPN / proxy', conn.length ? conn.join(', ') : 'None detected');
+          row(dl1, 'Connection type', ip.mobile ? 'Mobile network' : ip.datacenter ? 'Server' : 'Home / business');
+          if (ip.abuser) row(dl1, 'Reputation', 'Reported for abuse or spam');
+        } else {
+          row(dl1, 'VPN / proxy', ip.hosting_guess ? 'Probably — provider is a hosting / VPN company' : 'No sign (basic check)');
+          if (ME.role === 'admin') row(dl1, 'Exact VPN check', 'Add a free ipapi.is key in Settings', 'settings.php#security');
+        }
+        row(dl1, 'Host name', ip.host);
+      }
+      var ipDd = row(dl1, 'IP address', c.ip_address || '—');
+      if (ipDd && c.ip_address) { var cp = btn('', 'ghost sm vp-copy', 'copy', ipDd, 'Copy IP'); cp.onclick = function () { copyText(c.ip_address).then(function () { toast('IP copied'); }); }; }
+
+      // Source
+      var dl2 = section('src', 'How they found you');
+      var ref = (sess && sess.ref) || c.referrer || '';
+      row(dl2, 'Source', sourceName(ref, sess && sess.utm));
+      if (ref) row(dl2, 'Came from', short(ref), ref);
+      if (sess && sess.land) row(dl2, 'Landing page', path(sess.land), sess.land);
+      var utm = (sess && sess.utm) || {};
+      ['source', 'medium', 'campaign', 'term', 'content'].forEach(function (k) { if (utm[k]) row(dl2, 'Campaign ' + k, utm[k]); });
+      row(dl2, 'Chat started on', c.page_url ? path(c.page_url) : '', /^https?:/i.test(c.page_url || '') ? c.page_url : null);
+
+      // Activity
+      if (info) {
+        var dl3 = section('act', 'Activity on your website');
+        var now = 0; pages.forEach(function (p) { now += p.s; });
+        row(dl3, 'This visit', dur(now) + ' · ' + pages.length + ' page' + (pages.length === 1 ? '' : 's') + (sess.start ? ' · started ' + fullTime(new Date(sess.start).toISOString()) : ''));
+        row(dl3, 'All visits', info.visits + ' visit' + (info.visits === 1 ? '' : 's') + ' · ' + dur(info.total_time) + ' · ' + info.total_pages + ' pages');
+        if (info.first) row(dl3, 'First visit', fullTime(new Date(info.first).toISOString()));
+        if (pages.length) {
+          var ol = el('ol', 'vp-pages', null, dl3.parentNode);
+          pages.slice().reverse().forEach(function (p) {
+            var li = el('li', '', null, ol);
+            var a = el('a', '', p.t || path(p.u), li); a.href = p.u; a.target = '_blank'; a.rel = 'noopener noreferrer'; a.title = p.u;
+            var meta = el('small', '', path(p.u) + ' · ' + dur(p.s) + (p.at ? ' · ' + clock(new Date(p.at).toISOString()) : ''), li);
+            meta.title = p.u;
+          });
+        }
+        if (info.prev && info.prev.length) {
+          el('div', 'vp-h', 'Earlier visits', dl3.parentNode);
+          var ol2 = el('ol', 'vp-pages', null, dl3.parentNode);
+          info.prev.slice().reverse().forEach(function (p) {
+            var li = el('li', '', null, ol2);
+            el('span', '', p.start ? fullTime(new Date(p.start).toISOString()) : 'Earlier', li);
+            el('small', '', sourceName(p.ref, null) + ' · ' + p.pages + ' page' + (p.pages === 1 ? '' : 's') + ' · ' + dur(p.s), li);
+          });
+        }
+      } else {
+        var dl3b = section('act', 'Activity on your website');
+        row(dl3b, 'Pages read', 'Not available — this chat started before page tracking was added, or the visitor has an older copy of the chat box.');
+      }
+
+      // Device
+      var dl4 = section('dev', 'Device', false);
+      var d = (info && info.device) || {}, ua = parseUA(c.user_agent);
+      row(dl4, 'Browser', ua.browser);
+      row(dl4, 'System', ua.os || d.platform);
+      row(dl4, 'Device', [d.model, ua.type || (d.mobile ? 'Mobile' : d.touch ? 'Touch screen' : '')].filter(Boolean).join(' · '));
+      if (d.sw) row(dl4, 'Screen', d.sw + ' × ' + d.sh + (d.dpr && d.dpr !== 1 ? ' (' + d.dpr + '× sharp)' : ''));
+      if (d.vw) row(dl4, 'Browser window', d.vw + ' × ' + d.vh);
+      row(dl4, 'Language', d.langs || d.lang);
+      row(dl4, 'Device timezone', d.tz);
+      row(dl4, 'User agent', c.user_agent);
+
+      // Conversation
+      var dl5 = section('conv', 'Conversation', false);
+      row(dl5, 'Chat', '#' + c.id + ' · ' + (c.project_name || ''));
+      row(dl5, 'Started', c.created_at ? fullTime(c.created_at) : '');
+
+      // Block
+      var act = el('div', 'vp-actions', null, V.info);
+      var bl = v.blocked || {};
+      if (c.ip_address) blockBtn(act, c, 'ip', c.ip_address, bl.ip);
+      if (c.visitor_email) blockBtn(act, c, 'email', c.visitor_email, bl.email);
+      V.info.scrollTop = keepScroll;
+    }
+    function blockBtn(parent, c, kind, value, isBlocked) {
+      var label = kind === 'ip' ? 'IP address' : 'email';
+      if (isBlocked) {
+        if (ME.role !== 'admin') { el('div', 'muted small', 'This ' + label + ' is blocked.', parent); return; }
+        var u = btn('Unblock ' + label, 'ghost sm', 'unlock', parent);
+        u.onclick = function () {
+          busy(u, true);
+          api('unblock', { kind: kind, value: value, conversation_id: c.id }, 'POST').then(function () { toast('Unblocked ' + value); infoSig = ''; loadMessages(false); },
+            function (e) { busy(u, false); toast('Could not unblock. ' + errText(e), 'error'); });
+        };
+        return;
+      }
+      var b = btn('Block ' + label, 'ghost sm danger-text', 'block', parent);
+      b.onclick = function () {
+        confirmDialog({
+          title: 'Block ' + value + '?', ok: 'Block', danger: true,
+          body: kind === 'ip'
+            ? 'The chat box disappears for anyone on this IP address, on all your websites. People sharing the same network (an office, a mobile carrier) are blocked too. An admin can unblock it in Settings.'
+            : 'This email can no longer start or continue a chat. An admin can unblock it in Settings.'
+        }).then(function (ok) {
+          if (!ok) return;
+          busy(b, true);
+          var p = { conversation_id: c.id }; p[kind] = '1';
+          api('block', p, 'POST').then(function () { toast('Blocked ' + value); infoSig = ''; loadMessages(false); },
+            function (e) { busy(b, false); toast('Could not block. ' + errText(e), 'error'); });
+        });
+      };
     }
 
     function renderPresence(viewers) {
@@ -1191,7 +1408,8 @@
     var EV = {
       joined: ['eye', 'opened the conversation'], left: ['door', 'left the conversation'], replied: ['message', 'replied'],
       closed: ['lock', 'closed the conversation'], reopened: ['unlock', 'reopened the conversation'],
-      deleted: ['trash', 'deleted the conversation'], restored: ['restore', 'restored the conversation']
+      deleted: ['trash', 'deleted the conversation'], restored: ['restore', 'restored the conversation'],
+      blocked: ['info', 'blocked'], unblocked: ['info', 'unblocked']
     };
     function who(item) { return item.user_id === ME.id ? 'You' : (item.actor || 'Someone'); }
     function itemNode(it) {
@@ -1210,7 +1428,7 @@
         } else {
           icon(d ? d[0] : 'info', e);
           el('b', '', who(it), e);
-          e.appendChild(document.createTextNode(' ' + (d ? d[1] : it.type)));
+          e.appendChild(document.createTextNode(' ' + (d ? d[1] : it.type) + ((it.type === 'blocked' || it.type === 'unblocked') && it.detail ? ' ' + it.detail : '')));
         }
         var tm = el('time', '', '· ' + clock(it.created_at), e);
         tm.dateTime = it.created_at; tm.title = fullTime(it.created_at);

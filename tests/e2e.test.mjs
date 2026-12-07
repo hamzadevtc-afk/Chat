@@ -59,7 +59,8 @@ before(async () => {
   E = await freshInstall({ name: 'e2e', db: 'lc_t_e2e', port: 8098 });
   site = createServer((req, res) => {
     res.writeHead(200, { 'content-type': 'text/html' });
-    res.end(`<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><title>Host site</title></head>
+    const title = { '/pricing': 'Pricing plans', '/contact': 'Contact us' }[req.url.split('?')[0]] || 'Host site';
+    res.end(`<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><title>${title}</title></head>
       <body style="margin:0;font-family:sans-serif"><h1 style="padding:20px">A customer website</h1><p style="padding:0 20px">Lorem ipsum.</p>
       <script src="${E.server.url}/widget.js?v=test" data-key="${E.keys.Alpha}" async></script></body></html>`);
   }).listen(SITE_PORT);
@@ -425,4 +426,53 @@ test('project page live preview shows the greeting settings; no console errors a
   // The offline test makes the browser log its own failed requests; those are expected.
   assert.deepEqual(consoleErrors.filter(e => !/ERR_INTERNET_DISCONNECTED/.test(e)), []);
   assert.deepEqual(E.server.errors, []);
+});
+
+test('visitor panel: pages read, time on site, source and device', async () => {
+  const v = await visitorPage();
+  await v.page.goto(SITE + 'pricing?utm_source=newsletter&utm_medium=email#plans', { referer: 'https://www.google.com/' });
+  await v.page.waitForSelector('lc-chat-widget', { state: 'attached' });
+  await v.page.mouse.move(100, 100);
+  await sleep(5600); // one 5-second activity tick on the pricing page
+  await v.page.goto(SITE + 'contact');
+  await v.page.waitForSelector('lc-chat-widget', { state: 'attached' });
+  await v.w('.launcher').click();
+  await v.w('textarea').fill('Question about the pricing page');
+  await v.w('textarea').press('Enter');
+  // No agent is online, so the chat box asks for an email first.
+  await v.w('form.form input[type=email]').waitFor({ state: 'visible', timeout: 8000 });
+  await v.w('form.form input[type=email]').fill('reader@example.test');
+  await v.w('form.form button[type=submit]').click();
+  await v.w('.msg.v .tm', { hasText: SENT }).first().waitFor({ timeout: 8000 });
+  const cid = convOf('Question about the pricing page');
+  const info = JSON.parse(one(E.cfg, `SELECT visitor_info i FROM conversations WHERE id=${cid}`).i);
+  // Arriving from Google with a campaign link starts a new visit; the home page is the earlier one.
+  assert.deepEqual(info.session.pages.map(p => p.t), ['Pricing plans', 'Contact us']);
+  assert.ok(info.session.pages[0].s >= 5, 'active seconds counted');
+  assert.equal(info.session.ref, 'https://www.google.com/');
+  assert.equal(info.session.pages[0].u, SITE + 'pricing?utm_source=newsletter&utm_medium=email');
+  assert.equal(info.session.utm.source, 'newsletter');
+  assert.ok(info.device.sw > 0 && info.device.tz);
+  assert.equal(info.visits, 2);
+  assert.equal(info.prev.length, 1);
+  // leaving the page sends the final reading time
+  await v.page.goto('about:blank');
+  await sleep(500);
+
+  const a = await agentContext('admin@example.test');
+  await a.page.goto(E.server.url + '/admin/inbox.php?c=' + cid);
+  const panel = a.page.locator('.visitor-panel');
+  await panel.getByText('Pricing plans').first().waitFor({ timeout: 8000 });
+  const text = await panel.innerText();
+  assert.match(text, /How they found you/);
+  assert.match(text, /newsletter \(email\)/);
+  assert.match(text, /google\.com/);
+  assert.match(text, /This visit/);
+  assert.match(text, /2 pages/);
+  assert.match(text, /Earlier visits/);
+  assert.match(text, /Contact us/);
+  assert.match(text, /Block IP address/);
+  await a.page.screenshot({ path: join(ART, 'visitor-panel.png') });
+  await a.ctx.close();
+  await v.ctx.close();
 });

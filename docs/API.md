@@ -16,7 +16,7 @@ Timestamps are ISO-8601 UTC. These APIs are what a future mobile app would use t
 |---|---|---|---|
 | `heartbeat` | POST | `viewing` (open conversation id), `typing` (0/1), `since` (highest visitor message id this device already alerted on; omit on the first call) | `projects` (unread chats per project), `unread_chats`, `unread_msgs`, `latest_visitor_id`, `viewing` (echo of the id it answered for), `alerts[]` (the 20 most recent conversations with a visitor message after `since`: conversation_id, message_id, project, visitor, assigned_user_id, preview), `viewers` (other agents in `viewing`), `is_away`, `prefs`, `user`. It also refreshes presence and prunes stale viewers. Poll it every 5 s (15 s in a hidden tab). |
 | `conversations` | GET | `project_id?`, `status` = `open`\|`mine`\|`unassigned`\|`closed`\|`all`\|`trash` (admins only: agents get 403), `q` (name/email/#id), `limit` (1–300) | `conversations[]` (with preview, unread, assignee, viewers, deleted_by) and `has_more` |
-| `messages` | GET | `conversation_id`, plus one of: nothing (latest 50), `after_id`+`after_event` (incremental), `before_id` (older page) | `conversation` (incl. team, can_delete), `messages[]`, `events[]` (activity log), `has_more_before`, `viewers`. Marks the conversation as read. A deleted conversation returns 409 `deleted` to agents (admins can still read it). |
+| `messages` | GET | `conversation_id`, plus one of: nothing (latest 50), `after_id`+`after_event` (incremental), `before_id` (older page) | `conversation` (incl. team, can_delete, `visitor` and `trust`: see *Visitor details* below), `messages[]`, `events[]` (activity log), `has_more_before`, `viewers`. Marks the conversation as read. A deleted conversation returns 409 `deleted` to agents (admins can still read it). |
 | `reply` | POST | `conversation_id`, `body` (≤2000), `client_id` (8–40 `[A-Za-z0-9_-]`, idempotency key), `last_seen_id`, `force` (0/1), `ack_owner` (0/1) | `message`, `duplicate`. **409 `conflict`** in two cases: (a) `replied_by[]` is set when another agent replied after `last_seen_id`; (b) `assigned_to` is set when the open conversation belongs to a colleague who is online right now (never for admins, closed chats, or an away/offline owner). Resend with `force=1` to post anyway; `ack_owner=1` skips only (b) for the rest of your replies. Re-sending the same `client_id` never creates a second message, and returns the stored copy even if the conversation was closed or deleted since. |
 | `assign` | POST | `conversation_id`, `user_id` (0 = unassign), `expect` (the assignee you saw) | 409 `conflict` (+`assigned_to`) if `expect` is stale. Agents may only take an unassigned chat or release their own. 422 `invalid_user` if the user is not on the project team. |
 | `set_status` | POST | `conversation_id`, `status` = `open`\|`closed` | Logged as an activity event. |
@@ -26,8 +26,10 @@ Timestamps are ISO-8601 UTC. These APIs are what a future mobile app would use t
 | `delete_conversation` | POST, admin | `conversation_id` | Soft delete (moves to Trash), audited. Returns `retention_days`. |
 | `restore_conversation` | POST, admin | `conversation_id` | Audited. |
 | `purge_conversation` | POST, admin | `conversation_id`, `confirm=DELETE` | Permanent delete. The conversation must already be in Trash (otherwise 409). Audited. |
+| `block` | POST | `conversation_id`, `ip=1` and/or `email=1`, `reason?` | Any agent on the conversation. A blocked IP gets `403 blocked` from every widget call (the chat box doesn't show); a blocked email can't send or identify. Returns `blocked[]` (what was newly blocked). Logged as a `blocked` event and in the audit log. |
+| `unblock` | POST, admin | `kind` (`ip`\|`email`), `value`, `conversation_id?` | Also in Settings → Blocked visitors. |
 
-**Activity event types:** `joined`, `left`, `replied`, `assigned`, `unassigned`, `closed`, `reopened`, `deleted`, `restored`, and `note` (a v1 system line moved here by the upgrade; text in `detail`). They are never sent to visitors.
+**Activity event types:** `joined`, `left`, `replied`, `assigned`, `unassigned`, `closed`, `reopened`, `deleted`, `restored`, `blocked`, `unblocked`, and `note` (a v1 system line moved here by the upgrade; text in `detail`). They are never sent to visitors.
 
 ---
 
@@ -37,13 +39,24 @@ Every request carries `key` (the project's public key). The browser `Origin` mus
 
 | Action | Params | Returns |
 |---|---|---|
-| `config` | — | appearance, texts, greeting settings, online status |
-| `send` | `body`, `client_id`, `token?`, `page_url`, `referrer` | `token`, `message`. Idempotent on `client_id`, including a retried *first* message before the token is known (same IP, within 15 min). `503 busy` if an identical retry is still being processed: retry with the same `client_id`. |
-| `poll` | `token`, `after_id`, `seen` (1 = visitor is looking) | new `messages[]`, `agent_read_id` (for "Seen"), `typing` (anonymous), `has_more` |
+| `config` | — | `config` (appearance, texts, greeting settings, online status), `pass` (signed, needed to start a chat), `turnstile` (Cloudflare site key, or empty) |
+| `send` | `body`, `client_id`, `token?`, `page_url`, `referrer`, `info?` (journey JSON), `hp` (trap field, must be empty). Starting a new chat also needs `pass` and, when Cloudflare is set up, `cf` (a fresh Turnstile token) | `token`, `message`. New chats: `403 bad_pass` (missing, forged, other website's or over a day old: fetch `config` again), `429 too_fast` + `retry_in` (pass younger than 3 s), `403 bot_check_failed`, `422 rejected` (trap field filled), `403 blocked`. Idempotent on `client_id`, including a retried *first* message before the token is known (same IP, within 15 min). `503 busy` if an identical retry is still being processed: retry with the same `client_id`. |
+| `poll` | `token`, `after_id`, `seen` (1 = visitor is looking), `info?` | new `messages[]`, `agent_read_id` (for "Seen"), `typing` (anonymous), `has_more` |
 | `history` | `token`, `before_id` | one older page of 50 |
 | `identify` | `token`, `name`, `email` | |
+| `track` | `token`, `info` | Updates the journey (sent with `navigator.sendBeacon` when the visitor leaves a page). |
 
 Visitors never receive agent emails, internal events, other conversations or deleted conversations.
+
+### Visitor details (`conversation.visitor`, `conversation.trust`)
+
+The chat box records the visitor's journey in their own browser (`localStorage`): visits, where each visit came from (outside referrer, UTM tags, ad click ids), the pages read with **active** seconds on each (a background tab, or 2 minutes without a mouse/keyboard/scroll, stops the clock), earlier visits and device facts. A new visit starts after 30 minutes away, or on arriving from another website or a new campaign link. It reaches the server only once the visitor is in a chat (`send`, then `poll` at most every 15 s, `track` on leaving a page), at most 24 KB, cleaned and size-capped server side.
+
+`visitor` = `info` (that journey: `visits`, `first`, `total_time`, `total_pages`, `session{start, ref, land, utm, pages[{u, t, at, s}]}`, `prev[]`, `device{sw, sh, vw, vh, dpr, lang, langs, tz, tzo, touch, platform, model, mobile}`), `ip` (country, cc, region, city, lat, lon, tz, org, org_type, asn, host, and `vpn`, `proxy`, `tor`, `datacenter`, `mobile`, `abuser`, `crawler`, `vpn_service` with an ipapi.is key, otherwise `null` plus a `hosting_guess`), `lookup` (`done`\|`pending`\|`private`\|`off`), `seen_at`, `online` (seen in the last 45 s), `disposable` (email domain on the bundled list of ~120,000 throwaway providers), `blocked{ip, email}`.
+
+`trust` = `level` (`ok`\|`warn`\|`bad`) and `reasons[{good, text}]`, built from: the Cloudflare result, how fast a first-time visitor started typing, Tor / proxy / abuse / crawler (bad), VPN, data centre or a hosting-company provider, the device timezone not matching the IP's, a throwaway email (warn), and returning visits and pages read (good).
+
+IP look-ups (`includes/visitor.php`) run after the visitor's response, only for public addresses, cached 7 days per IP (a failure is retried after an hour). Settings → Visitor security turns them off or adds the key.
 
 ---
 

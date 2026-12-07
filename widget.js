@@ -1,4 +1,4 @@
-/*! Live Chat widget v2.0.0 - vanilla JS, Shadow DOM, no dependencies */
+/*! Live Chat widget v2.1.0 - vanilla JS, Shadow DOM, no dependencies */
 (function () {
   'use strict';
   var S = document.currentScript;
@@ -29,6 +29,193 @@
   var timer = 0, fails = 0, inflight = false, loaded = false, more = false, grTimer = 0;
   var outbox = [], sending = false, retryT = 0, retries = 0;
   var MOBILE = function () { return window.innerWidth <= 480; };
+
+  /*
+   * ---------- visitor journey ----------
+   * Kept in this browser only (localStorage): visits, where this visit came from, the pages
+   * read and the active seconds on each (a page left in the background, or idle for 2 minutes,
+   * stops counting). It reaches the server only once the visitor is in a chat.
+   */
+  var PASS = '', CF_KEY = '', hpField = null;
+  var J = (function () {
+    var GAP = 30 * 60000, IDLE = 120000, TICK = 5000, MAXP = 60;
+    var act = Date.now(), cur = null, dirty = true, dev = device();
+    function cut(v, n) { v = String(v || ''); return v.length > n ? v.slice(0, n) : v; }
+    function url(u) { // drop the fragment and tracking noise; keep the path and query
+      try { var x = new URL(u, location.href); x.hash = ''; return cut(x.href, 400); } catch (e) { return ''; }
+    }
+    function load() {
+      var j = null;
+      try { j = JSON.parse(get('j') || 'null'); } catch (e) {}
+      return j && typeof j === 'object' && j.session ? j : null;
+    }
+    function utm() {
+      var q = new URLSearchParams(location.search), o = {};
+      ['source', 'medium', 'campaign', 'term', 'content'].forEach(function (k) { var v = q.get('utm_' + k); if (v) o[k] = cut(v, 100); });
+      if (!o.source) {
+        if (q.get('gclid') || q.get('gbraid') || q.get('wbraid')) { o.source = 'Google Ads'; o.medium = o.medium || 'cpc'; }
+        else if (q.get('msclkid')) { o.source = 'Microsoft Ads'; o.medium = o.medium || 'cpc'; }
+        else if (q.get('fbclid')) o.source = 'Facebook';
+        else if (q.get('ttclid')) o.source = 'TikTok Ads';
+        else if (q.get('li_fat_id')) o.source = 'LinkedIn Ads';
+      }
+      return o;
+    }
+    function device() {
+      var n = navigator, d = {
+        sw: screen.width, sh: screen.height, vw: window.innerWidth, vh: window.innerHeight,
+        dpr: window.devicePixelRatio || 1, lang: n.language || '', langs: (n.languages || []).join(', '),
+        tz: '', tzo: -new Date().getTimezoneOffset(), touch: (n.maxTouchPoints || 0) > 0,
+        platform: (n.userAgentData && n.userAgentData.platform) || n.platform || '',
+        model: '', mobile: n.userAgentData ? !!n.userAgentData.mobile : /Mobi|Android|iPhone/i.test(n.userAgent)
+      };
+      try { d.tz = Intl.DateTimeFormat().resolvedOptions().timeZone || ''; } catch (e) {}
+      try {
+        n.userAgentData.getHighEntropyValues(['model', 'platformVersion']).then(function (v) {
+          if (v.model) d.model = cut(v.model, 60);
+          if (v.platformVersion && d.platform) d.platform = cut(d.platform + ' ' + v.platformVersion, 60);
+          dirty = true;
+        }, function () {});
+      } catch (e) {}
+      return d;
+    }
+    function save(j) { put('j', JSON.stringify(j)); }
+    // Read, change, write back at once: other tabs of the same site share the record.
+    function extRef() {
+      try { if (document.referrer && new URL(document.referrer).host !== location.host) return url(document.referrer); } catch (e) {}
+      return '';
+    }
+    function edit(fn, arriving) {
+      var now = Date.now(), j = load(), u = arriving ? utm() : null, r = arriving ? extRef() : '';
+      // Like analytics tools: arriving from another website or a new campaign link starts a new visit.
+      var fresh = j && arriving && ((r && r !== j.session.ref) || (u.source && JSON.stringify(u) !== JSON.stringify(j.session.utm || {})));
+      if (!j || fresh || now - (j.last || 0) > GAP) {
+        var p = j || { visits: 0, first: now, total_time: 0, total_pages: 0, prev: [] };
+        if (j) {
+          var sec = 0; j.session.pages.forEach(function (x) { sec += x.s; });
+          p.prev = (p.prev || []).concat([{ start: j.session.start, ref: j.session.ref, land: j.session.land, pages: j.session.pages.length, s: sec }]).slice(-10);
+        }
+        p.visits = (p.visits || 0) + 1;
+        p.session = { start: now, ref: extRef(), land: url(location.href), utm: u || utm(), pages: [] };
+        j = p;
+        cur = null;
+      }
+      fn(j, now);
+      j.last = now;
+      save(j);
+      dirty = true;
+      return j;
+    }
+    var loaded = false;
+    function page() {
+      var u = url(location.href);
+      if (cur && cur.u === u) return;
+      var arriving = !loaded; loaded = true; // a real page load, not an in-page address change
+      edit(function (j, now) {
+        cur = { u: u, t: cut(document.title, 120), at: now, s: 0 };
+        j.session.pages.push(cur);
+        if (j.session.pages.length > MAXP) j.session.pages = j.session.pages.slice(-MAXP);
+        j.total_pages = (j.total_pages || 0) + 1;
+      }, arriving);
+    }
+    function tick() {
+      if (document.hidden || Date.now() - act > IDLE || !cur) return;
+      edit(function (j) {
+        var mine = null;
+        j.session.pages.forEach(function (x) { if (x.at === cur.at && x.u === cur.u) mine = x; });
+        if (!mine) { mine = cur; j.session.pages.push(mine); } // a new visit began in another tab
+        mine.s += TICK / 1000;
+        if (document.title && mine.t !== document.title) mine.t = cut(document.title, 120); // pages that set their title late
+        cur = mine;
+        j.total_time = (j.total_time || 0) + TICK / 1000;
+      });
+    }
+    function seen() { act = Date.now(); }
+    ['pointerdown', 'pointermove', 'keydown', 'scroll', 'touchstart', 'wheel'].forEach(function (e) {
+      window.addEventListener(e, seen, { passive: true, capture: true });
+    });
+    document.addEventListener('visibilitychange', function () { if (!document.hidden) { seen(); page(); } });
+    // Single-page sites change the address without loading a page.
+    ['pushState', 'replaceState'].forEach(function (m) {
+      var o = history[m];
+      if (typeof o === 'function') history[m] = function () { var r = o.apply(this, arguments); setTimeout(page, 0); return r; };
+    });
+    window.addEventListener('popstate', function () { setTimeout(page, 0); });
+    if (!PREVIEW) { page(); setInterval(tick, TICK); }
+    return {
+      // The journey as the server takes it; null when nothing changed since the last send.
+      info: function (force) {
+        if (!dirty && !force) return null;
+        var j = load();
+        if (!j) return null;
+        dirty = false;
+        var o = { visits: j.visits, first: j.first, total_time: j.total_time, total_pages: j.total_pages, session: j.session, prev: j.prev || [], device: dev };
+        var s = JSON.stringify(o);
+        while (s.length > 20000 && o.session.pages.length > 1) { o.session.pages = o.session.pages.slice(Math.ceil(o.session.pages.length / 4)); s = JSON.stringify(o); }
+        return s;
+      },
+      changed: function () { dirty = true; }
+    };
+  })();
+  var lastInfo = 0;
+  function infoForPoll() { // at most every 15 s
+    if (Date.now() - lastInfo < 15000) return null;
+    var i = J.info();
+    if (i) lastInfo = Date.now();
+    return i;
+  }
+  // When the visitor leaves a page, the time read on it is sent once more.
+  window.addEventListener('pagehide', function () {
+    if (!token || PREVIEW || !navigator.sendBeacon) return;
+    var p = new URLSearchParams();
+    p.append('key', KEY); p.append('token', token); p.append('info', J.info(true) || '');
+    try { navigator.sendBeacon(API + '?action=track', p); } catch (e) {}
+  });
+
+  /*
+   * ---------- Cloudflare Turnstile (only when the site owner set it up) ----------
+   * Its script and box live in the page, outside the chat's Shadow DOM, which it can't render in.
+   * Mostly invisible; a "Verify you are human" box shows above the chat only when Cloudflare
+   * is unsure. Each new chat gets a fresh, single-use token.
+   */
+  var cfBox = null, cfWid = null, cfWait = null, cfLoading = null;
+  function cfLoad(cb) {
+    if (window.turnstile) return cb(true);
+    if (cfLoading) return cfLoading.push(cb);
+    cfLoading = [cb];
+    var sc = document.createElement('script');
+    sc.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
+    sc.async = true;
+    sc.onload = function () { var l = cfLoading; cfLoading = null; l.forEach(function (f) { f(!!window.turnstile); }); };
+    sc.onerror = function () { var l = cfLoading; cfLoading = null; sc.remove(); l.forEach(function (f) { f(false); }); };
+    document.head.appendChild(sc);
+  }
+  function cfToken(cb) {
+    if (!CF_KEY) return cb('');
+    cfLoad(function (ok) {
+      if (!ok) return cb('');
+      var done = false;
+      function fin(t) { if (done) return; done = true; clearTimeout(tm); cfWait = null; if (cfBox) cfBox.style.display = 'none'; cb(t || ''); }
+      var tm = setTimeout(function () { fin(''); }, 60000); // time to tick the box if one is shown
+      cfWait = fin;
+      try {
+        if (!cfBox) {
+          cfBox = document.createElement('div');
+          cfBox.setAttribute('style', 'position:fixed;z-index:2147483647;right:16px;bottom:96px;display:none');
+          document.body.appendChild(cfBox);
+          cfWid = window.turnstile.render(cfBox, {
+            sitekey: CF_KEY, appearance: 'interaction-only', execution: 'execute',
+            callback: function (t) { if (cfWait) cfWait(t); },
+            'error-callback': function () { if (cfWait) cfWait(''); return true; },
+            'expired-callback': function () {},
+            'before-interactive-callback': function () { cfBox.style.display = 'block'; },
+            'after-interactive-callback': function () { cfBox.style.display = 'none'; }
+          });
+        } else window.turnstile.reset(cfWid);
+        window.turnstile.execute(cfBox);
+      } catch (e) { fin(''); }
+    });
+  }
 
   /* ---------- helpers ---------- */
   function h(tag, cls, parent, text) {
@@ -240,6 +427,11 @@
     sendBtn.type = 'submit';
     sendBtn.setAttribute('aria-label', 'Send message');
     sendBtn.innerHTML = svg('send');
+    // Trap field: off-screen and skipped by keyboard and screen readers; only bots fill it in.
+    hpField = h('input', '', ft);
+    hpField.type = 'text'; hpField.name = 'website'; hpField.tabIndex = -1; hpField.autocomplete = 'off';
+    hpField.setAttribute('aria-hidden', 'true');
+    hpField.setAttribute('style', 'position:absolute;left:-9999px;width:1px;height:1px;opacity:0');
     ft.onsubmit = function (e) { e.preventDefault(); submitText(); };
     ta.onkeydown = function (e) {
       if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); submitText(); }
@@ -598,10 +790,32 @@
     var x = outbox.shift(), text = x[0], row = x[1], id = x[2], tm = row.lastChild;
     row.className = 'msg v p'; row.onclick = null; tm.textContent = 'Sending\u2026';
     function done() { sending = false; pump(); }
+    function again(ms) { outbox.unshift(x); sending = false; clearTimeout(retryT); retryT = setTimeout(pump, ms); }
+    var newChat = !token;
+    // A new chat needs a fresh Cloudflare token (when set up) before it is sent.
+    if (newChat && CF_KEY && x.cf == null) {
+      tm.textContent = 'Checking\u2026';
+      return cfToken(function (t) { x.cf = t; sending = false; outbox.unshift(x); pump(); });
+    }
+    var cf = x.cf || ''; x.cf = null;
     req('send', {
       token: token || '', body: text, name: vName, email: vEmail, client_id: id,
-      page_url: location.href.slice(0, 1000), referrer: document.referrer.slice(0, 1000)
+      page_url: location.href.slice(0, 1000), referrer: document.referrer.slice(0, 1000),
+      pass: newChat ? PASS : null, cf: newChat && CF_KEY ? cf : null, hp: hpField ? hpField.value : '',
+      info: J.info(true)
     }, function (err, j) {
+      if (err === 'bad_pass' && !x.fresh) { // the page was open for over a day: get a new pass, then send
+        x.fresh = 1;
+        return req('config', null, function (e2, c) { if (!e2) { PASS = c.pass; CF_KEY = c.turnstile || ''; } again(0); });
+      }
+      if (err === 'too_fast') return again(((j && j.retry_in) || 1) * 1000 + 200);
+      if (err === 'not_found' && token) { token = null; put('t', null); return again(0); } // the chat was removed: start a new one
+      if (err === 'blocked' || err === 'bot_check_failed' || err === 'rejected') {
+        row.className = 'msg v f';
+        tm.textContent = err === 'blocked' ? 'Sorry, this chat is not available.' : 'Couldn\u2019t confirm you\u2019re a person \u2014 tap to try again';
+        row.onclick = err === 'blocked' ? null : function () { doSend(text, row, id); };
+        return done();
+      }
       if (err === 'email_required' || err === 'details_required') {
         // Hold this message and every one behind it; all are sent, in order, after the form.
         row.remove();
@@ -652,7 +866,7 @@
     if (inflight || !token) return;
     inflight = true;
     clearTimeout(timer);
-    req('poll', { token: token, after_id: lastId, seen: isOpen && !document.hidden ? 1 : 0 }, function (err, j) {
+    req('poll', { token: token, after_id: lastId, seen: isOpen && !document.hidden ? 1 : 0, info: infoForPoll() }, function (err, j) {
       inflight = false;
       if (err === 'not_found') { token = null; put('t', null); return; }
       if (err) { fails++; if (off) off.hidden = fails < 2; schedule(); return; }
@@ -705,6 +919,8 @@
     req('config', null, function (err, j) {
       if (err) { console.warn('[Live chat] not shown: ' + err); host.remove(); return; }
       C = j.config;
+      PASS = j.pass || '';
+      CF_KEY = j.turnstile || '';
       online = C.online;
       applyConfig();
       if (token) poll();

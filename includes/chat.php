@@ -12,7 +12,7 @@ const TRASH_RETENTION_DEFAULT = 30; // days; 0 = keep deleted conversations fore
 /** Activity types shown in the conversation timeline (never sent to visitors). */
 function event_types(): array
 {
-    return ['joined', 'left', 'replied', 'assigned', 'unassigned', 'closed', 'reopened', 'deleted', 'restored'];
+    return ['joined', 'left', 'replied', 'assigned', 'unassigned', 'closed', 'reopened', 'deleted', 'restored', 'blocked', 'unblocked'];
 }
 
 function log_event(int $convId, ?array $u, string $type, ?string $detail = null): void
