@@ -323,6 +323,12 @@ function push_visitor_message(int $convId, int $msgId): void
     if (!$c || !$m || $c['deleted_at'] !== null) {
         return;
     }
+    // A visitor sending several lines in a row rings once, not for every line (saves the phone and the server).
+    $gap = (int)cfg('push_min_interval', 10);
+    if ($gap > 0 && !q('UPDATE conversations SET last_push_at = UTC_TIMESTAMP() WHERE id = ?
+                       AND (last_push_at IS NULL OR last_push_at < (UTC_TIMESTAMP() - INTERVAL ' . $gap . ' SECOND))', [$convId])->rowCount()) {
+        return;
+    }
     $team = array_map(fn($r) => (int)$r['id'], project_team((int)$c['project_id']));
     if (!$team) {
         return;
@@ -345,8 +351,8 @@ function push_visitor_message(int $convId, int $msgId): void
             continue;
         }
         $prefs = user_prefs($s);
-        if ($prefs['only_mine'] && $assigned !== null && $assigned !== $uid) {
-            continue;
+        if ($assigned !== null && $assigned !== $uid) {
+            continue; // an assigned chat rings only for the agent handling it
         }
         $byUser[$uid][] = $s;
     }

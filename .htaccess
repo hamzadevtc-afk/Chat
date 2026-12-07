@@ -10,14 +10,14 @@ DirectoryIndex index.php index.html
   RewriteRule ^ https://%{HTTP_HOST}%{REQUEST_URI} [L,R=301]
 
   # Private folders
-  RewriteRule ^(includes|logs|\.git)(/|$) - [F,L]
+  RewriteRule ^(includes|logs|tests|docs|\.git)(/|$) - [F,L]
 
   # Root goes to the dashboard
   RewriteRule ^$ admin/ [L,R=302]
 </IfModule>
 
 # Private files
-<FilesMatch "^(config\.php|config\.sample\.php|.*\.(sql|log|md|lock|json|sh)|\..*)$">
+<FilesMatch "^(config\.php.*|config\.sample\.php|.*\.(sql|log|md|lock|json|sh|bak|old|orig|swp|txt)|.*~|\..*)$">
   Require all denied
 </FilesMatch>
 
@@ -37,5 +37,5 @@ DirectoryIndex index.php index.html
 </IfModule>
 
 <IfModule mod_deflate.c>
-  AddOutputFilterByType DEFLATE application/javascript text/javascript text/css application/json
+  AddOutputFilterByType DEFLATE text/html text/plain application/javascript text/javascript text/css application/json application/manifest+json image/svg+xml
 </IfModule>

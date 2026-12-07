@@ -5,6 +5,13 @@ const SESSION_IDLE_SECONDS = 8 * 3600;
 const LOGIN_MAX_FAILS = 5;
 const LOGIN_LOCK_MINUTES = 15;
 const LOGIN_MAX_FAILS_PER_IP = 20;
+const LOGIN_MAX_FAILS_PER_ACCOUNT = 40; // from all addresses together, per LOGIN_LOCK_MINUTES (stops botnets guessing one password)
+
+function csp_nonce(): string
+{
+    static $n = null;
+    return $n ??= base64_encode(random_bytes(16));
+}
 
 function start_session(): void
 {
@@ -14,7 +21,11 @@ function start_session(): void
     // Dashboard pages must never be framed by another site (clickjacking).
     if (!headers_sent()) {
         header('X-Frame-Options: SAMEORIGIN');
-        header("Content-Security-Policy: frame-ancestors 'self'");
+        // Scripts only from this site (plus the dashboard's own inline boot data, by nonce): an injected
+        // <script> or javascript: link can't run even if some text slipped through unescaped.
+        header("Content-Security-Policy: default-src 'self'; script-src 'self' 'nonce-" . csp_nonce() . "'; style-src 'self' 'unsafe-inline'; "
+            . "img-src 'self' data: blob: https:; font-src 'self' data: https:; connect-src 'self'; frame-src 'self'; worker-src 'self' blob:; "
+            . "manifest-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'self'");
         header('Referrer-Policy: same-origin');
     }
     session_name('lcsid');
@@ -37,6 +48,11 @@ function start_session(): void
     $_SESSION['last_activity'] = $now;
 }
 
+function password_fingerprint(string $hash): string
+{
+    return substr(hash_hmac('sha256', $hash, 'lc-session'), 0, 20);
+}
+
 /** Current user row, re-read from the DB each request so role changes apply immediately. */
 function current_user(): ?array
 {
@@ -48,7 +64,15 @@ function current_user(): ?array
     if (!empty($_SESSION['uid'])) {
         $row = q('SELECT * FROM users WHERE id = ?', [(int)$_SESSION['uid']])->fetch();
         if ($row) {
-            unset($row['password_hash']);
+            // A password change (by the user or an admin) signs out every other device.
+            if (!isset($_SESSION['pwv'])) {
+                $_SESSION['pwv'] = password_fingerprint((string)$row['password_hash']); // sessions from before this check
+            }
+            if (!hash_equals(password_fingerprint((string)$row['password_hash']), (string)$_SESSION['pwv'])) {
+                $row = false;
+            } else {
+                unset($row['password_hash']);
+            }
         }
         $user = $row ?: null;
         if (!$user) {
@@ -163,19 +187,28 @@ function login_locked(string $email, string $ip): bool
         'SELECT COUNT(*) FROM login_attempts WHERE ip_address = ? AND created_at >= (UTC_TIMESTAMP() - INTERVAL ' . LOGIN_LOCK_MINUTES . ' MINUTE)',
         [$ip]
     )->fetchColumn();
-    return $ipFails >= LOGIN_MAX_FAILS_PER_IP;
+    if ($ipFails >= LOGIN_MAX_FAILS_PER_IP) {
+        return true;
+    }
+    $accountFails = (int)q(
+        'SELECT COUNT(*) FROM login_attempts WHERE email = ? AND created_at >= (UTC_TIMESTAMP() - INTERVAL ' . LOGIN_LOCK_MINUTES . ' MINUTE)',
+        [$email]
+    )->fetchColumn();
+    return $accountFails >= LOGIN_MAX_FAILS_PER_ACCOUNT;
 }
 
 /** Returns the user on success, or an error string. */
 function attempt_login(string $email, string $password)
 {
     $email = strtolower(trim($email));
-    $ip = client_ip();
+    $ip = ip_bucket(client_ip()); // IPv6: one /64 network counts as one address
     if (login_locked($email, $ip)) {
         return 'Too many failed attempts. Try again in ' . LOGIN_LOCK_MINUTES . ' minutes.';
     }
     $u = q('SELECT * FROM users WHERE email = ?', [$email])->fetch();
-    if (!$u || !password_verify($password, $u['password_hash'])) {
+    // Same work whether or not the email exists, so response times don't reveal valid logins.
+    $ok = password_verify($password, $u ? $u['password_hash'] : '$2y$10$36gyU8gYiqAQpAUndCzbYuy2c/O4X6ICjJd94jFfo4TUTf0EGvNye');
+    if (!$u || !$ok) {
         q('INSERT INTO login_attempts (email, ip_address, created_at) VALUES (?, ?, UTC_TIMESTAMP())', [$email, $ip]);
         // Housekeeping
         if (random_int(1, 50) === 1) {
@@ -186,11 +219,12 @@ function attempt_login(string $email, string $password)
             : 'Wrong email or password.';
     }
     if (password_needs_rehash($u['password_hash'], PASSWORD_DEFAULT)) {
-        q('UPDATE users SET password_hash = ? WHERE id = ?', [password_hash($password, PASSWORD_DEFAULT), $u['id']]);
+        $u['password_hash'] = password_hash($password, PASSWORD_DEFAULT);
+        q('UPDATE users SET password_hash = ? WHERE id = ?', [$u['password_hash'], $u['id']]);
     }
     q('DELETE FROM login_attempts WHERE email = ? AND ip_address = ?', [$email, $ip]);
     session_regenerate_id(true);
-    $_SESSION = ['uid' => (int)$u['id'], 'last_activity' => time()];
+    $_SESSION = ['uid' => (int)$u['id'], 'last_activity' => time(), 'pwv' => password_fingerprint((string)$u['password_hash'])];
     q('UPDATE users SET last_seen_at = UTC_TIMESTAMP() WHERE id = ?', [$u['id']]);
     return $u;
 }

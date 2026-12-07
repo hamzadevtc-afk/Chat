@@ -22,6 +22,11 @@ $routes = [
     'reply'                => 'POST',
     'set_status'           => 'POST',
     'assign'               => 'POST',
+    'transfer'             => 'POST',
+    'request_chat'         => 'POST',
+    'transfer_answer'      => 'POST',
+    'transfer_cancel'      => 'POST',
+    'take_over'            => 'POST',
     'set_away'             => 'POST',
     'set_prefs'            => 'POST',
     'leave'                => 'POST',
@@ -121,6 +126,9 @@ function conversation_out(array $c, array $u): array
             ],
         ],
         'trust'            => visitor_trust($c),
+        // Only the assigned agent replies; an unassigned chat is open to the team (the first reply claims it).
+        'can_reply'        => $c['assigned_user_id'] === null || (int)$c['assigned_user_id'] === (int)$u['id'],
+        'transfer'         => transfer_out(transfer_pending((int)$c['id']), $u),
     ];
 }
 
@@ -154,8 +162,13 @@ try {
          *            (omit on first call: only the baseline is returned)
          * ---------------------------------------------------------------- */
         case 'heartbeat':
-            q('UPDATE users SET last_seen_at = UTC_TIMESTAMP() WHERE id = ?', [$u['id']]);
-            prune_stale_viewers();
+            // Light on the database: "last seen" is only rewritten every 15 s, and the clean-up jobs run on
+            // about one heartbeat in ten (every dashboard tab sends one every few seconds).
+            q('UPDATE users SET last_seen_at = UTC_TIMESTAMP() WHERE id = ? AND (last_seen_at IS NULL OR last_seen_at < (UTC_TIMESTAMP() - INTERVAL 15 SECOND))', [$u['id']]);
+            $housekeeping = random_int(1, max(1, (int)cfg('housekeeping_every', 10))) === 1;
+            if ($housekeeping) {
+                prune_stale_viewers();
+            }
             // `viewing` = the conversation open in this tab. Presence is per conversation:
             // another tab (or a page without a conversation) never makes the agent "leave".
             // Leaving is explicit (action=leave) or by timeout (prune_stale_viewers).
@@ -170,7 +183,9 @@ try {
             if ($reportsViewing && $viewing > 0) {
                 touch_viewer($viewing, $u, ($in['typing'] ?? '0') === '1');
             }
-            purge_expired_trash();
+            if ($housekeeping) {
+                purge_expired_trash();
+            }
 
             $per = [];
             $totalMsgs = 0;
@@ -192,7 +207,8 @@ try {
                                       (SELECT m.body FROM messages m WHERE m.id = c.last_visitor_message_id) AS body
                                FROM conversations c JOIN projects p ON p.id = c.project_id
                                WHERE c.project_id IN ($ph) AND c.deleted_at IS NULL AND c.last_visitor_message_id > ?
-                               ORDER BY c.last_visitor_message_id DESC LIMIT 20", [...$pids, (int)$since])->fetchAll();
+                                 AND (c.assigned_user_id IS NULL OR c.assigned_user_id = ?)
+                               ORDER BY c.last_visitor_message_id DESC LIMIT 20", [...$pids, (int)$since, $u['id']])->fetchAll();
                     foreach ($rows as $r) {
                         $alerts[] = [
                             'conversation_id' => (int)$r['id'],
@@ -217,6 +233,8 @@ try {
                 'is_away'          => (bool)$u['is_away'],
                 'prefs'            => user_prefs($u),
                 'user'             => ['id' => (int)$u['id'], 'name' => $u['name'], 'role' => $u['role']],
+                'transfers'        => transfers_for_user($u),          // waiting for my answer
+                'transfer_updates' => transfer_updates_for_user($u),   // my handovers answered just now
             ]);
 
         /* ------------------------------------------------------------------ */
@@ -337,7 +355,9 @@ try {
             // Mark read (agents share one inbox, as before).
             if ($c['deleted_at'] === null) {
                 $maxId = (int)q('SELECT COALESCE(MAX(id), 0) FROM messages WHERE conversation_id = ?', [$cid])->fetchColumn();
-                if ((int)$c['unread_for_agent'] > 0 || (int)$c['agent_read_id'] < $maxId) {
+                // Only the dashboard itself marks read (it sends the CSRF header): a link on another site can't.
+                $fromDashboard = csrf_valid($_SERVER['HTTP_X_CSRF_TOKEN'] ?? null);
+                if ($fromDashboard && ((int)$c['unread_for_agent'] > 0 || (int)$c['agent_read_id'] < $maxId)) {
                     q('UPDATE conversations SET unread_for_agent = 0, agent_read_id = GREATEST(agent_read_id, ?) WHERE id = ?', [$maxId, $cid]);
                 }
             }
@@ -368,7 +388,6 @@ try {
             }
             $lastSeen = (int)($in['last_seen_id'] ?? 0);
             $force = ($in['force'] ?? '0') === '1';
-            $ackOwner = ($in['ack_owner'] ?? '0') === '1';
 
             // A retry of a reply that was already stored answers with the stored copy, even if the
             // conversation was closed or deleted in the meantime (the reply did get saved).
@@ -380,7 +399,7 @@ try {
                     json_ok(['message' => agent_message_out($dup), 'duplicate' => true]);
                 }
             }
-            $result = tx(function () use ($u, $cid, $body, $clientId, $lastSeen, $force, $ackOwner) {
+            $result = tx(function () use ($u, $cid, $body, $clientId, $lastSeen, $force) {
                 $c = conversation_for($u, $cid, false, true); // row lock serialises concurrent replies
                 if ($clientId !== '') {
                     $dup = q('SELECT m.*, us.name AS agent_name FROM messages m LEFT JOIN users us ON us.id = m.user_id
@@ -398,16 +417,10 @@ try {
                             return ['conflict' => $others];
                         }
                     }
-                    // Owned by a colleague who is online right now: warn once instead of answering over them.
-                    // Not for admins, not for closed chats, not when the owner is away/offline, and not
-                    // after the agent acknowledged it (ack_owner=1, sent by "Send anyway").
-                    if (!$ackOwner && !is_admin($u) && $c['status'] === 'open' && $c['assigned_user_id'] !== null && (int)$c['assigned_user_id'] !== (int)$u['id']) {
-                        $owner = q('SELECT name FROM users WHERE id = ? AND is_away = 0 AND last_seen_at >= (UTC_TIMESTAMP() - INTERVAL 2 MINUTE)',
-                            [$c['assigned_user_id']])->fetchColumn();
-                        if ($owner !== false) {
-                            return ['conflict' => [], 'assigned_to' => $owner];
-                        }
-                    }
+                }
+                // Only the agent the chat is assigned to may reply (admins take it over first).
+                if ($c['assigned_user_id'] !== null && (int)$c['assigned_user_id'] !== (int)$u['id']) {
+                    return ['locked' => user_name((int)$c['assigned_user_id'])];
                 }
                 $firstReply = !q("SELECT 1 FROM messages WHERE conversation_id = ? AND sender = 'agent' AND user_id = ? LIMIT 1", [$cid, $u['id']])->fetchColumn();
                 q("INSERT INTO messages (conversation_id, sender, user_id, body, client_id, created_at) VALUES (?, 'agent', ?, ?, ?, UTC_TIMESTAMP())",
@@ -421,6 +434,7 @@ try {
                 }
                 if ($c['assigned_user_id'] === null) {
                     log_event($cid, $u, 'assigned', $u['name']);
+                    transfer_expire_all($cid);
                 }
                 if ($firstReply) {
                     log_event($cid, $u, 'replied');
@@ -430,6 +444,9 @@ try {
                 return ['message' => agent_message_out($m), 'duplicate' => false];
             });
             q('UPDATE users SET last_seen_at = UTC_TIMESTAMP() WHERE id = ?', [$u['id']]);
+            if (isset($result['locked'])) {
+                json_out(['ok' => false, 'error' => 'assigned_to_other', 'assigned_to' => $result['locked']], 423);
+            }
             if (isset($result['conflict'])) {
                 json_out(['ok' => false, 'error' => 'conflict', 'replied_by' => $result['conflict'], 'assigned_to' => $result['assigned_to'] ?? null], 409);
             }
@@ -467,11 +484,15 @@ try {
                 if ($target === $current) {
                     return ['ok' => true];
                 }
-                if (!is_admin($u)) {
-                    $allowed = ($target === (int)$u['id'] && $current === 0) || ($target === 0 && $current === (int)$u['id']);
-                    if (!$allowed) {
-                        return ['error' => 'forbidden'];
-                    }
+                // Direct changes: take an unassigned chat yourself, or release one (yours; admins: any).
+                // Giving a chat to someone else is a handover (action=transfer) they must accept.
+                $me = (int)$u['id'];
+                if ($target !== 0 && $target !== $me) {
+                    return ['error' => 'use_transfer'];
+                }
+                $allowed = ($target === $me && ($current === 0 || is_admin($u))) || ($target === 0 && ($current === $me || is_admin($u)));
+                if (!$allowed) {
+                    return ['error' => 'forbidden'];
                 }
                 $name = null;
                 if ($target) {
@@ -482,16 +503,147 @@ try {
                     $name = $team[$target];
                 }
                 q('UPDATE conversations SET assigned_user_id = ?, updated_at = UTC_TIMESTAMP() WHERE id = ?', [$target ?: null, $c['id']]);
-                log_event((int)$c['id'], $u, $target ? 'assigned' : 'unassigned', $target ? $name : user_name($current));
+                transfer_expire_all((int)$c['id']);
+                if ($target && $current) {
+                    log_event((int)$c['id'], $u, 'taken_over', user_name($current)); // an admin took it from a colleague
+                } else {
+                    log_event((int)$c['id'], $u, $target ? 'assigned' : 'unassigned', $target ? $name : user_name($current));
+                }
                 return ['ok' => true];
             });
             if (isset($res['error'])) {
-                $code = ['conflict' => 409, 'forbidden' => 403, 'invalid_user' => 422][$res['error']];
+                $code = ['conflict' => 409, 'forbidden' => 403, 'invalid_user' => 422, 'use_transfer' => 422][$res['error']];
                 json_out(['ok' => false] + $res, $code);
             }
             json_ok();
 
         /* ------------------------------------------------------------------ */
+        /* ------------------------------------------------------------------
+         * Handovers (see includes/transfer.php)
+         *   transfer         conversation_id, user_id, note?   offer the chat to a colleague (owner or admin)
+         *   request_chat     conversation_id, note?            ask the owner for it (any team member)
+         *   transfer_answer  id, accept (1/0)                  the person asked (admins also for requests)
+         *   transfer_cancel  id                                whoever asked, or an admin
+         *   take_over        conversation_id                   admins: take a colleague's chat at once
+         * ---------------------------------------------------------------- */
+        case 'transfer':
+        case 'request_chat':
+            $note = clean_line($in['note'] ?? '', 255) ?: null;
+            $res = tx(function () use ($u, $in, $action, $note) {
+                $c = conversation_for($u, (int)($in['conversation_id'] ?? 0), false, true);
+                $owner = $c['assigned_user_id'] !== null ? (int)$c['assigned_user_id'] : null;
+                $me = (int)$u['id'];
+                if ($action === 'transfer') {
+                    $to = (int)($in['user_id'] ?? 0);
+                    if ($owner !== $me && !is_admin($u)) {
+                        return ['error' => 'forbidden', 'code' => 403]; // only the owner (or an admin) hands a chat over
+                    }
+                    if ($to === 0 || $to === $owner || $to === $me) {
+                        return ['error' => 'invalid_user', 'code' => 422];
+                    }
+                    $kind = 'offer';
+                    $decider = $to;
+                } else {
+                    if ($owner === null) {
+                        return ['error' => 'unassigned', 'code' => 409]; // nobody owns it: just reply or take it
+                    }
+                    if ($owner === $me) {
+                        return ['error' => 'already_yours', 'code' => 409];
+                    }
+                    $to = $me;
+                    $kind = 'request';
+                    $decider = $owner;
+                }
+                $team = array_column(project_team((int)$c['project_id']), 'name', 'id');
+                if (!isset($team[$to])) {
+                    return ['error' => 'invalid_user', 'code' => 422];
+                }
+                $p = transfer_pending((int)$c['id'], true);
+                if ($p) {
+                    return ['error' => 'transfer_pending', 'code' => 409, 'transfer' => transfer_out($p, $u)];
+                }
+                q("INSERT INTO chat_transfers (conversation_id, kind, from_user_id, to_user_id, created_by, decider_id, note, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, UTC_TIMESTAMP())", [$c['id'], $kind, $owner, $to, $me, $decider, $note]);
+                $id = (int)db()->lastInsertId();
+                log_event((int)$c['id'], $u, $kind === 'offer' ? 'transfer_offered' : 'transfer_requested', $kind === 'offer' ? $team[$to] : ($team[$owner] ?? null));
+                return ['id' => $id];
+            });
+            if (isset($res['error'])) {
+                json_out(['ok' => false, 'error' => $res['error']] + (isset($res['transfer']) ? ['transfer' => $res['transfer']] : []), $res['code']);
+            }
+            after_response(fn() => transfer_notify_new($res['id']));
+            json_ok(['transfer_id' => $res['id']]);
+
+        case 'transfer_answer':
+        case 'transfer_cancel':
+            $tid = (int)($in['id'] ?? 0);
+            $accept = $action === 'transfer_answer' && ($in['accept'] ?? '') === '1';
+            $res = tx(function () use ($u, $tid, $action, $accept) {
+                $cid = (int)q('SELECT conversation_id FROM chat_transfers WHERE id = ?', [$tid])->fetchColumn();
+                if (!$cid) {
+                    return ['error' => 'not_found', 'code' => 404];
+                }
+                $c = conversation_for($u, $cid, true, true); // locks the conversation, checks access
+                $t = q('SELECT * FROM chat_transfers WHERE id = ? FOR UPDATE', [$tid])->fetch();
+                $live = transfer_pending($cid);
+                if (!$live || (int)$live['id'] !== $tid) {
+                    return ['error' => 'not_pending', 'code' => 409, 'status' => $t['status']];
+                }
+                $me = (int)$u['id'];
+                if ($action === 'transfer_cancel') {
+                    if ((int)$t['created_by'] !== $me && !is_admin($u)) {
+                        return ['error' => 'forbidden', 'code' => 403];
+                    }
+                    q("UPDATE chat_transfers SET status = 'cancelled', decided_at = UTC_TIMESTAMP(), decided_by = ? WHERE id = ?", [$me, $tid]);
+                    log_event($cid, $u, 'transfer_cancelled');
+                    return ['status' => 'cancelled'];
+                }
+                if ((int)$t['decider_id'] !== $me && !($t['kind'] === 'request' && is_admin($u))) {
+                    return ['error' => 'forbidden', 'code' => 403];
+                }
+                $owner = $c['assigned_user_id'] !== null ? (int)$c['assigned_user_id'] : null;
+                $from = $t['from_user_id'] !== null ? (int)$t['from_user_id'] : null;
+                $to = (int)$t['to_user_id'];
+                if ($accept && ($c['deleted_at'] !== null || $owner !== $from || !in_array($to, array_map(fn($r) => (int)$r['id'], project_team((int)$c['project_id'])), true))) {
+                    // The chat changed hands (or was deleted) since: this handover no longer applies.
+                    q("UPDATE chat_transfers SET status = 'expired', decided_at = UTC_TIMESTAMP() WHERE id = ?", [$tid]);
+                    return ['error' => 'stale', 'code' => 409];
+                }
+                $status = $accept ? 'accepted' : 'declined';
+                q('UPDATE chat_transfers SET status = ?, decided_at = UTC_TIMESTAMP(), decided_by = ? WHERE id = ?', [$status, $me, $tid]);
+                if ($accept) {
+                    q('UPDATE conversations SET assigned_user_id = ?, updated_at = UTC_TIMESTAMP() WHERE id = ?', [$to, $cid]);
+                    $names = transfer_names($t);
+                    log_event($cid, $u, 'transferred', ($names['from'] ? $names['from'] . ' → ' : '') . $names['to']);
+                } else {
+                    log_event($cid, $u, 'transfer_declined');
+                }
+                return ['status' => $status];
+            });
+            if (isset($res['error'])) {
+                json_out(['ok' => false, 'error' => $res['error']] + (isset($res['status']) ? ['status' => $res['status']] : []), $res['code']);
+            }
+            if ($action === 'transfer_answer') {
+                after_response(fn() => transfer_notify_answer($tid));
+            }
+            json_ok(['status' => $res['status']]);
+
+        case 'take_over':
+            if (!is_admin($u)) {
+                json_err('forbidden', 403);
+            }
+            tx(function () use ($u, $in) {
+                $c = conversation_for($u, (int)($in['conversation_id'] ?? 0), false, true);
+                $prev = $c['assigned_user_id'] !== null ? (int)$c['assigned_user_id'] : null;
+                if ($prev === (int)$u['id']) {
+                    return;
+                }
+                q('UPDATE conversations SET assigned_user_id = ?, updated_at = UTC_TIMESTAMP() WHERE id = ?', [$u['id'], $c['id']]);
+                transfer_expire_all((int)$c['id']);
+                log_event((int)$c['id'], $u, $prev ? 'taken_over' : 'assigned', $prev ? user_name($prev) : $u['name']);
+            });
+            json_ok();
+
         case 'set_away':
             $away = (int)(($in['away'] ?? '0') === '1');
             q('UPDATE users SET is_away = ?, last_seen_at = UTC_TIMESTAMP() WHERE id = ?', [$away, $u['id']]);

@@ -27,6 +27,8 @@ export function writeConfig(name, dbName, port) {
     base_url: `http://127.0.0.1:${port}`, client_ip_header: 'HTTP_X_TEST_IP', debug: false,
     push_test_receiver: `http://127.0.0.1:${PUSH_PORT}/push/`,
     min_chat_seconds: 0,
+    housekeeping_every: 1,
+    push_min_interval: 0,
     ip_lookup_url: `http://127.0.0.1:${FAKE_PORT}/ipapi/`,
     turnstile_verify_url: `http://127.0.0.1:${FAKE_PORT}/turnstile`,
   })};\n`);
@@ -86,7 +88,7 @@ export class Client {
     return r;
   }
   api(action, params = {}, method = 'GET') {
-    if (method === 'GET') return this.req(`/admin/api.php?action=${action}&` + new URLSearchParams(params));
+    if (method === 'GET') return this.req(`/admin/api.php?action=${action}&` + new URLSearchParams(params), { headers: { 'x-csrf-token': this.csrf } });
     return this.req(`/admin/api.php?action=${action}`, { method: 'POST', form: params, headers: { 'x-csrf-token': this.csrf } });
   }
 }

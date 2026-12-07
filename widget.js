@@ -1,4 +1,4 @@
-/*! Live Chat widget v2.1.0 - vanilla JS, Shadow DOM, no dependencies */
+/*! Live Chat widget v2.2.0 - vanilla JS, Shadow DOM, no dependencies */
 (function () {
   'use strict';
   var S = document.currentScript;
@@ -158,8 +158,8 @@
     };
   })();
   var lastInfo = 0;
-  function infoForPoll() { // at most every 15 s
-    if (Date.now() - lastInfo < 15000) return null;
+  function infoForPoll() { // at most every 30 s
+    if (Date.now() - lastInfo < 30000) return null;
     var i = J.info();
     if (i) lastInfo = Date.now();
     return i;
@@ -801,7 +801,7 @@
     req('send', {
       token: token || '', body: text, name: vName, email: vEmail, client_id: id,
       page_url: location.href.slice(0, 1000), referrer: document.referrer.slice(0, 1000),
-      pass: newChat ? PASS : null, cf: newChat && CF_KEY ? cf : null, hp: hpField ? hpField.value : '',
+      pass: PASS || null, // needed whenever this message may start a new chat (also after one was deleted) cf: newChat && CF_KEY ? cf : null, hp: hpField ? hpField.value : '',
       info: J.info(true)
     }, function (err, j) {
       if (err === 'bad_pass' && !x.fresh) { // the page was open for over a day: get a new pass, then send
@@ -859,7 +859,7 @@
   function schedule() {
     clearTimeout(timer);
     if (!token || PREVIEW) return;
-    var d = fails ? Math.min(60000, 3000 * Math.pow(2, fails)) : document.hidden ? 15000 : isOpen ? 2000 : 8000;
+    var d = fails ? Math.min(60000, 3000 * Math.pow(2, fails)) : document.hidden ? 30000 : isOpen ? 3000 : 12000;
     timer = setTimeout(poll, d);
   }
   function poll() {

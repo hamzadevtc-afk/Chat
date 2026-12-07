@@ -8,7 +8,7 @@
  */
 declare(strict_types=1);
 
-const SCHEMA_VERSION = 5;
+const SCHEMA_VERSION = 6;
 
 /**
  * Called on every request: one primary-key lookup. (No file cache: a cached
@@ -85,6 +85,10 @@ function migrate(): void
         if ($v < 5) {
             migrate_v5();
             q("INSERT INTO settings (name, value) VALUES ('schema_version', '5') ON DUPLICATE KEY UPDATE value = '5'");
+        }
+        if ($v < 6) {
+            migrate_v6();
+            q("INSERT INTO settings (name, value) VALUES ('schema_version', '6') ON DUPLICATE KEY UPDATE value = '6'");
         }
     } finally {
         $pdo->query("SELECT RELEASE_LOCK('lc_migrate')");
@@ -255,4 +259,38 @@ function migrate_v5(): void
     // Websites and caches may serve the previous chat box (without the pass) for a while after
     // an upgrade: accept its chats for 3 days, marked in the visitor panel, so no lead is lost.
     db()->prepare("INSERT IGNORE INTO settings (name, value) VALUES ('pass_grace_until', ?)")->execute([(string)(time() + 3 * 86400)]);
+}
+
+/**
+ * v6: chat handovers. An "offer" hands a chat to a colleague, who must accept it; a "request"
+ * asks the agent who owns a chat to hand it over. Until accepted, the owner keeps the chat.
+ */
+function migrate_v6(): void
+{
+    db()->exec("CREATE TABLE IF NOT EXISTS chat_transfers (
+        id              INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+        conversation_id INT UNSIGNED NOT NULL,
+        kind            ENUM('offer','request') NOT NULL,
+        from_user_id    INT UNSIGNED NULL,
+        to_user_id      INT UNSIGNED NOT NULL,
+        created_by      INT UNSIGNED NOT NULL,
+        decider_id      INT UNSIGNED NOT NULL,
+        status          ENUM('pending','accepted','declined','cancelled','expired') NOT NULL DEFAULT 'pending',
+        note            VARCHAR(255) NULL,
+        created_at      DATETIME NOT NULL,
+        decided_at      DATETIME NULL,
+        decided_by      INT UNSIGNED NULL,
+        KEY idx_conv (conversation_id, status),
+        KEY idx_decider (decider_id, status),
+        KEY idx_creator (created_by, decided_at),
+        FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
+    // Rate limits count IPv6 visitors per /64 network; pushes are throttled per conversation.
+    if (!column_exists('conversations', 'ip_bucket')) {
+        db()->exec('ALTER TABLE conversations ADD COLUMN ip_bucket VARCHAR(64) NULL, ADD KEY idx_bucket (project_id, ip_bucket, created_at)');
+        db()->exec('UPDATE conversations SET ip_bucket = ip_address WHERE ip_address NOT LIKE \'%:%\'');
+    }
+    if (!column_exists('conversations', 'last_push_at')) {
+        db()->exec('ALTER TABLE conversations ADD COLUMN last_push_at DATETIME NULL');
+    }
 }

@@ -84,9 +84,66 @@ function new_project_key(): string
     return 'pk_' . random_hex(12); // 27 chars
 }
 
+/** Cloudflare's published edge ranges (https://www.cloudflare.com/ips/). */
+const CLOUDFLARE_RANGES = [
+    '173.245.48.0/20', '103.21.244.0/22', '103.22.200.0/22', '103.31.4.0/22', '141.101.64.0/18', '108.162.192.0/18',
+    '190.93.240.0/20', '188.114.96.0/20', '197.234.240.0/22', '198.41.128.0/17', '162.158.0.0/15', '104.16.0.0/13',
+    '104.24.0.0/14', '172.64.0.0/13', '131.0.72.0/22',
+    '2400:cb00::/32', '2606:4700::/32', '2803:f800::/32', '2405:b500::/32', '2405:8100::/32', '2a06:98c0::/29', '2c0f:f248::/32',
+];
+
+function ip_in_cidr(string $ip, string $cidr): bool
+{
+    [$net, $bits] = explode('/', $cidr) + [1 => ''];
+    $a = @inet_pton($ip);
+    $b = @inet_pton($net);
+    if ($a === false || $b === false || strlen($a) !== strlen($b)) {
+        return false;
+    }
+    $bits = $bits === '' ? strlen($a) * 8 : (int)$bits;
+    $bytes = intdiv($bits, 8);
+    if (substr($a, 0, $bytes) !== substr($b, 0, $bytes)) {
+        return false;
+    }
+    $rem = $bits % 8;
+    if ($rem === 0) {
+        return true;
+    }
+    $mask = 0xFF << (8 - $rem) & 0xFF;
+    return (ord($a[$bytes]) & $mask) === (ord($b[$bytes]) & $mask);
+}
+
+/**
+ * The visitor's address used for limits and blocks: an IPv6 address counts per /64 network
+ * (one home or phone gets a whole /64, so single addresses are free to rotate).
+ */
+function ip_bucket(string $ip): string
+{
+    if (str_contains($ip, ':') && ($bin = @inet_pton($ip)) !== false && strlen($bin) === 16) {
+        return (string)inet_ntop(substr($bin, 0, 8) . str_repeat("\0", 8)) . '/64';
+    }
+    return $ip;
+}
+
 function client_ip(): string
 {
     $hdr = (string)cfg('client_ip_header', '');
+    $remote = (string)($_SERVER['REMOTE_ADDR'] ?? '0.0.0.0');
+    // A forwarded-for header is only believed from the proxy that sets it: with Cloudflare, only when the
+    // request really comes from Cloudflare. Otherwise anyone reaching the server directly could pick any IP
+    // and step around login lockouts, rate limits and blocks.
+    if ($hdr === 'HTTP_CF_CONNECTING_IP') {
+        $fromCf = false;
+        foreach (CLOUDFLARE_RANGES as $r) {
+            if (ip_in_cidr($remote, $r)) {
+                $fromCf = true;
+                break;
+            }
+        }
+        if (!$fromCf) {
+            return $remote;
+        }
+    }
     if ($hdr !== '' && !empty($_SERVER[$hdr])) {
         $ip = trim(explode(',', (string)$_SERVER[$hdr])[0]);
         if (filter_var($ip, FILTER_VALIDATE_IP)) {

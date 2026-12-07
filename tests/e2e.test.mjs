@@ -387,10 +387,10 @@ test('responsive matrix: widget + dashboard fit every screen with no horizontal 
     const noScroll = () => a.page.evaluate(() => document.documentElement.scrollWidth <= innerWidth);
     assert.ok(await noScroll(), `${name}: inbox list has no horizontal scroll`);
     await a.page.locator('.conv-item').first().click();
-    await a.page.locator('.reply textarea').waitFor();
+    await a.page.locator('.reply textarea, .reply-closed').first().waitFor(); // a colleague's chat shows the locked bar
     await sleep(300);
     assert.ok(await noScroll(), `${name}: conversation has no horizontal scroll`);
-    const rb = await a.page.locator('.reply textarea').boundingBox();
+    const rb = await a.page.locator('.reply textarea, .reply-closed').first().boundingBox();
     assert.ok(rb.y + rb.height <= h + 0.5 && rb.width > 120, `${name}: reply box visible`);
     await a.page.screenshot({ path: join(ART, `dashboard-${name}.png`) });
     // Log out is reachable on every size
@@ -474,5 +474,53 @@ test('visitor panel: pages read, time on site, source and device', async () => {
   assert.match(text, /Block IP address/);
   await a.page.screenshot({ path: join(ART, 'visitor-panel.png') });
   await a.ctx.close();
+  await v.ctx.close();
+});
+
+test('handover: Sam hands the chat to Kim, Kim accepts from the pop-up, then only Kim can reply', async () => {
+  const sam = await agentContext('sam@example.test');
+  const kim = await agentContext('kim@example.test');
+  await sleep(4000); // heartbeats: both online
+  const v = await visitorPage();
+  await v.w('.launcher').click();
+  await v.w('textarea').fill('I need help with a refund');
+  await v.w('textarea').press('Enter');
+  await v.w('.msg.v .tm', { hasText: SENT }).first().waitFor({ timeout: 8000 });
+  const cid = convOf('I need help with a refund');
+
+  // Sam answers (the chat becomes Sam's) and offers it to Kim.
+  await sam.page.goto(E.server.url + '/admin/inbox.php?c=' + cid);
+  await sam.page.locator('.reply textarea').fill('Hi, Sam here');
+  await sam.page.locator('.reply textarea').press('Enter');
+  await sam.page.locator('.tm.agent', { hasText: 'Hi, Sam here' }).waitFor();
+  await sam.page.locator('select.assign-sel').selectOption(String(E.ids?.kim ?? +one(E.cfg, "SELECT id FROM users WHERE name='Kim Agent'").id));
+  await sam.page.locator('[data-modal-ok]').click();
+  await sam.page.locator('.banner', { hasText: 'Waiting for Kim Agent to accept' }).waitFor({ timeout: 8000 });
+  await sam.page.locator('.reply textarea').waitFor(); // Sam keeps the chat until Kim accepts
+
+  // Kim, on another page, gets the pop-up with Accept / Decline.
+  await kim.page.goto(E.server.url + '/admin/index.php');
+  const card = kim.page.locator('.toast.tcard', { hasText: 'Chat assigned to you' });
+  await card.waitFor({ timeout: 12000 });
+  assert.match(await card.innerText(), /Sam Agent wants to hand you the chat/);
+  await sleep(600); // let the pop-up finish sliding in
+  await kim.page.screenshot({ path: join(ART, 'handover-offer.png') });
+  await card.getByRole('button', { name: 'Accept' }).click();
+  await kim.page.waitForURL(/inbox\.php/);
+  await kim.page.locator('.reply textarea').waitFor({ timeout: 8000 });
+
+  // Sam is told, and is now locked out of replying.
+  await sam.page.locator('.toast', { hasText: 'Kim Agent accepted the chat' }).waitFor({ timeout: 12000 });
+  await sam.page.locator('.reply-closed.locked', { hasText: 'Kim Agent is handling this chat' }).waitFor({ timeout: 8000 });
+  assert.equal(await sam.page.locator('.reply textarea').count(), 0);
+  await sam.page.screenshot({ path: join(ART, 'handover-locked.png') });
+
+  // Sam asks for it back; Kim declines from the banner.
+  await sam.page.locator('.reply-closed.locked').getByRole('button', { name: 'Request this chat' }).click();
+  await kim.page.locator('.banner', { hasText: 'Sam Agent asks for this chat' }).waitFor({ timeout: 12000 });
+  await kim.page.locator('.banner').getByRole('button', { name: 'Decline' }).click();
+  await sam.page.locator('.toast', { hasText: 'declined your request' }).waitFor({ timeout: 12000 });
+  assert.equal(+one(E.cfg, `SELECT assigned_user_id a FROM conversations WHERE id=${cid}`).a, +one(E.cfg, "SELECT id FROM users WHERE name='Kim Agent'").id);
+  for (const x of [sam, kim]) await x.ctx.close();
   await v.ctx.close();
 });

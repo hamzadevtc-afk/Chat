@@ -5,7 +5,7 @@
 declare(strict_types=1);
 
 define('APP_ROOT', dirname(__DIR__));
-define('APP_VERSION', '2.3.0');
+define('APP_VERSION', '2.4.0');
 
 ini_set('display_errors', '0');
 ini_set('log_errors', '1');
@@ -38,6 +38,7 @@ require __DIR__ . '/migrate.php';
 require __DIR__ . '/chat.php';
 require __DIR__ . '/push.php';
 require __DIR__ . '/visitor.php';
+require __DIR__ . '/transfer.php';
 
 // Upgrade the database automatically after new files are uploaded.
 if (!empty($GLOBALS['CONFIG']['db_name']) && !defined('LC_INSTALLER')) {

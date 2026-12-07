@@ -58,7 +58,8 @@
     var ctrl = window.AbortController ? new AbortController() : null;
     var opt = { method: method, credentials: 'same-origin', headers: {}, signal: ctrl ? ctrl.signal : undefined };
     if (method === 'GET' && params) url += '&' + new URLSearchParams(params).toString();
-    if (method === 'POST') { opt.headers['X-CSRF-Token'] = CSRF; opt.body = new URLSearchParams(params || {}); }
+    opt.headers['X-CSRF-Token'] = CSRF; // also on GET: the server only marks chats read for its own dashboard
+    if (method === 'POST') opt.body = new URLSearchParams(params || {});
     var t = ctrl ? setTimeout(function () { ctrl.abort(); }, timeoutMs || 15000) : 0;
     return fetch(url, opt).then(function (r) {
       clearTimeout(t);
@@ -145,6 +146,7 @@
     var o = /iPhone|iPad/.test(ua) ? 'iOS' : /Android/.test(ua) ? 'Android' : /Windows/.test(ua) ? 'Windows' : /Mac OS X/.test(ua) ? 'macOS' : /Linux/.test(ua) ? 'Linux' : '';
     return b + (o ? ' on ' + o : '');
   }
+  function tSig(c) { return c && c.transfer ? c.transfer.id + c.transfer.status : ''; }
   /* ---------- visitor panel helpers ---------- */
   function dur(sec) {
     sec = Math.round(+sec || 0);
@@ -232,11 +234,12 @@
     el('span', 'msg', msg, t);
     var timer;
     function close() { clearTimeout(timer); t.classList.add('out'); setTimeout(function () { t.remove(); }, 200); }
-    if (opts.action) {
-      var b = el('button', '', opts.action.label, t);
+    (opts.actions || (opts.action ? [opts.action] : [])).forEach(function (a) {
+      var b = el('button', a.primary ? 'primary' : '', a.label, t);
       b.type = 'button';
-      b.onclick = function () { close(); opts.action.fn(); };
-    }
+      b.onclick = function () { if (a.keep !== true) close(); a.fn(close); };
+    });
+    if (opts.title) { var tt = el('strong', 'ttl', opts.title); t.insertBefore(tt, t.firstChild); t.classList.add('tcard'); }
     if (opts.timeout !== 0) timer = setTimeout(close, opts.timeout || (opts.action ? 8000 : 3500)); // 0 = stays until acted on
     return { close: close };
   }
@@ -719,6 +722,59 @@
   /* ================================================================== */
   /*  Heartbeat: presence, badges, title, alerts (one loop per tab)      */
   /* ================================================================== */
+  /* ================================================================== */
+  /*  Chat handovers: "Sam wants to hand you a chat" → Accept / Decline  */
+  /* ================================================================== */
+  var Transfers = (function () {
+    var cards = {}, seenUpdates = {};
+    function goTo(cid) { if (Inbox.active()) Inbox.open(cid); else location.href = 'inbox.php?c=' + cid; }
+    function answer(t, accept, close) {
+      return api('transfer_answer', { id: t.id, accept: accept ? 1 : 0 }, 'POST').then(function () {
+        close();
+        toast(accept ? (t.kind === 'offer' ? 'The chat with ' + t.visitor + ' is now yours' : 'You handed the chat to ' + t.to) : 'Declined');
+        Inbox.refresh(t.conversation_id);
+        if (accept && t.kind === 'offer') goTo(t.conversation_id);
+      }, function (e) {
+        close();
+        toast(e.message === 'stale' || e.message === 'not_pending' ? 'This handover is no longer valid — the chat changed hands or was withdrawn.' : 'Could not answer. ' + errText(e), 'error');
+        Inbox.refresh(t.conversation_id);
+      });
+    }
+    function show(t) {
+      var title = t.kind === 'offer' ? 'Chat assigned to you' : 'Handover request';
+      var msg = t.kind === 'offer'
+        ? t.by + ' wants to hand you the chat with ' + t.visitor + ' (' + t.project + '). It stays with ' + (t.from || 'the team') + ' until you accept.'
+        : t.by + ' asks for your chat with ' + t.visitor + ' (' + t.project + ').';
+      if (t.note) msg += ' “' + t.note + '”';
+      cards[t.id] = toast(msg, { title: title, timeout: 0, actions: [
+        { label: t.kind === 'offer' ? 'Accept' : 'Hand over', primary: true, keep: true, fn: function (close) { answer(t, true, close); } },
+        { label: 'Decline', keep: true, fn: function (close) { answer(t, false, close); } },
+        { label: 'View', keep: true, fn: function () { goTo(t.conversation_id); } }
+      ] });
+      if (PREFS.sound) Sound.play(PREFS.tone, PREFS.volume);
+      if (window.Notification && Notification.permission === 'granted' && document.hidden && !Push.isOn()) {
+        try { new Notification(title, { body: msg, tag: 'transfer-' + t.id }); } catch (e) {}
+      }
+    }
+    function handle(j) {
+      var live = {};
+      (j.transfers || []).forEach(function (t) { live[t.id] = 1; if (!cards[t.id]) show(t); });
+      Object.keys(cards).forEach(function (id) { if (!live[id]) { cards[id].close(); delete cards[id]; } }); // answered elsewhere
+      (j.transfer_updates || []).forEach(function (t) {
+        var k = 'lc_tu_' + t.id;
+        if (seenUpdates[k] || store(k)) return;
+        seenUpdates[k] = 1; store(k, '1');
+        var ok = t.status === 'accepted', who = t.decided_by || (t.kind === 'offer' ? t.to : t.from) || 'Your colleague';
+        toast(t.kind === 'offer'
+          ? who + (ok ? ' accepted the chat with ' + t.visitor + '.' : ' declined the chat with ' + t.visitor + '. It stays with you.')
+          : who + (ok ? ' handed you the chat with ' + t.visitor + '.' : ' declined your request for the chat with ' + t.visitor + '.'),
+          { type: ok ? '' : 'error', timeout: 8000, action: ok && t.kind === 'request' ? { label: 'Open', fn: function () { goTo(t.conversation_id); } } : null });
+        Inbox.refresh(t.conversation_id);
+      });
+    }
+    return { handle: handle };
+  })();
+
   var Heartbeat = (function () {
     var timer = 0, inflight = false, again = false, typingUntil = 0, viewing = 0, last = null, nowTimer = 0, expired = false;
     function run() {
@@ -742,6 +798,7 @@
         renderAway(j.is_away);
         if (j.prefs && (!notifPop || notifPop.hidden) && !prefTimer && !prefSaving) { PREFS = j.prefs; renderPrefs(); }
         Notifier.handle(j);
+        Transfers.handle(j);
         Ringer.check(j.unread_chats);
         Inbox.onHeartbeat(j, last);
         last = j;
@@ -753,7 +810,7 @@
       }).then(function () {
         inflight = false;
         if (again) { again = false; return run(); }
-        timer = Tick.set(run, document.hidden ? 4000 : 2500);
+        timer = Tick.set(run, document.hidden ? 8000 : 3500); // phones and closed tabs are reached by push
       });
     }
     function now() { clearTimeout(nowTimer); nowTimer = setTimeout(run, 150); }
@@ -914,7 +971,7 @@
   /* ================================================================== */
   var inboxRoot = $('[data-inbox]');
   var Inbox = inboxRoot ? initInbox(inboxRoot) : {
-    active: function () { return false; }, open: function () {}, viewing: function () { return 0; }, onHeartbeat: function () {}
+    active: function () { return false; }, open: function () {}, viewing: function () { return 0; }, onHeartbeat: function () {}, refresh: function () {}
   };
   Heartbeat.start();
 
@@ -1123,6 +1180,24 @@
       V.foot.textContent = '';
       var c = S.data;
       if (c.deleted_at) { el('div', 'reply-closed', 'This conversation is in the Trash. Restore it to reply.', V.foot); V.input = null; return; }
+      if (!c.can_reply) {
+        V.input = null;
+        var box = el('div', 'reply-closed locked', null, V.foot);
+        icon('lock', box);
+        var t = c.transfer;
+        el('span', 'grow', t && t.kind === 'request' && t.by_me
+          ? 'You asked ' + (c.assigned_to || 'the owner') + ' for this chat. You can reply once they hand it over.'
+          : (c.assigned_to || 'Another agent') + ' is handling this chat. Only ' + (c.assigned_to || 'they') + ' can reply.', box);
+        if (!t) {
+          var rq = btn('Request this chat', 'primary sm', 'user-check', box);
+          rq.onclick = function () { requestChat(rq); };
+        }
+        if (IS_ADMIN) {
+          var to = btn('Take over now', 'ghost sm', null, box);
+          to.onclick = function () { takeOver(to); };
+        }
+        return;
+      }
       var form = el('form', 'reply', null, V.foot);
       V.input = el('textarea', '', null, form);
       V.input.rows = 2; V.input.maxLength = 2000;
@@ -1166,19 +1241,22 @@
           btn('Delete forever', 'ghost sm danger-text', 'trash', V.actions).onclick = function () { purgeConv(this); };
         }
       } else {
-        // Assignment
+        // Assignment: take it, release it, hand it to a colleague (they accept), or ask for it.
+        var cur = c.assigned_user_id || 0, owner = cur === ME.id, canGive = owner || IS_ADMIN;
         var sel = el('select', 'assign-sel', null, V.actions);
         sel.setAttribute('aria-label', 'Assigned agent');
-        var cur = c.assigned_user_id || 0;
         var opt0 = el('option', '', 'Unassigned', sel); opt0.value = 0;
+        if (cur && !canGive) opt0.disabled = true;
         c.team.forEach(function (m) {
-          var o = el('option', '', m.id === ME.id ? 'Me (' + m.name + ')' : m.name, sel);
+          var label = m.name;
+          if (m.id === ME.id) label = cur && !owner ? (IS_ADMIN ? 'Me — take over' : 'Me — request this chat') : 'Me (' + m.name + ')';
+          else if (m.id !== cur && canGive) label = m.name + ' — hand over';
+          var o = el('option', '', label, sel);
           o.value = m.id;
-          if (!IS_ADMIN && !(m.id === ME.id && (cur === 0 || cur === ME.id)) && m.id !== cur) o.disabled = true;
+          if (m.id !== ME.id && m.id !== cur && !canGive) o.disabled = true;
         });
-        if (!IS_ADMIN && cur !== 0 && cur !== ME.id) opt0.disabled = true;
         sel.value = cur;
-        sel.onchange = function () { assign(+sel.value, cur, sel); };
+        sel.onchange = function () { assignChoice(+sel.value, cur, sel); };
         var tg = btn(c.status === 'open' ? 'Close' : 'Reopen', 'ghost sm', c.status === 'open' ? 'lock' : 'unlock', V.actions, c.status === 'open' ? 'Close conversation' : 'Reopen conversation');
         tg.onclick = function () { toggleStatus(tg); };
         if (c.visitor_email) btn('', 'ghost sm', 'copy', V.actions, 'Copy visitor email').onclick = function () { copyText(c.visitor_email).then(function () { toast('Email copied'); }); };
@@ -1191,10 +1269,10 @@
       V.banner.hidden = true; V.banner.textContent = ''; V.banner.className = 'banner';
       if (c.deleted_at) {
         showBanner('danger', 'trash', 'Deleted' + (c.deleted_by ? ' by ' + c.deleted_by : '') + ' · ' + fullTime(c.deleted_at) + '. Hidden from the visitor. Restore it to continue the conversation.');
-      } else if (c.assigned_user_id && !mine) {
-        showBanner('warn', 'user-check', 'Assigned to ' + (c.assigned_to || 'another agent') + '. You can still reply — check with them first to avoid answering twice.');
+      } else if (c.transfer) {
+        transferBanner(c);
       }
-      var mode = c.deleted_at ? 'trash' : 'reply';
+      var mode = c.deleted_at ? 'trash' : c.can_reply ? 'reply' : 'locked:' + c.assigned_user_id + ':' + tSig(c);
       if (V.replyMode !== mode) { V.replyMode = mode; buildReplyBox(); }
       renderInfo(c);
     }
@@ -1250,7 +1328,7 @@
         if (value == null || value === '') return null;
         el('dt', '', label, dl);
         var dd = el('dd', '', null, dl);
-        if (href) { var a = el('a', '', value, dd); a.href = href; a.target = '_blank'; a.rel = 'noopener noreferrer'; }
+        if (href && /^(https?:\/\/|settings\.php)/i.test(href)) { var a = el('a', '', value, dd); a.href = href; a.target = '_blank'; a.rel = 'noopener noreferrer'; }
         else if (value instanceof Node) dd.appendChild(value);
         else dd.textContent = value;
         return dd;
@@ -1315,7 +1393,7 @@
           var ol = el('ol', 'vp-pages', null, dl3.parentNode);
           pages.slice().reverse().forEach(function (p) {
             var li = el('li', '', null, ol);
-            var a = el('a', '', p.t || path(p.u), li); a.href = p.u; a.target = '_blank'; a.rel = 'noopener noreferrer'; a.title = p.u;
+            var a = el('a', '', p.t || path(p.u), li); if (/^https?:\/\//i.test(p.u)) a.href = p.u; a.target = '_blank'; a.rel = 'noopener noreferrer'; a.title = p.u;
             var meta = el('small', '', path(p.u) + ' · ' + dur(p.s) + (p.at ? ' · ' + clock(new Date(p.at).toISOString()) : ''), li);
             meta.title = p.u;
           });
@@ -1409,7 +1487,10 @@
       joined: ['eye', 'opened the conversation'], left: ['door', 'left the conversation'], replied: ['message', 'replied'],
       closed: ['lock', 'closed the conversation'], reopened: ['unlock', 'reopened the conversation'],
       deleted: ['trash', 'deleted the conversation'], restored: ['restore', 'restored the conversation'],
-      blocked: ['info', 'blocked'], unblocked: ['info', 'unblocked']
+      blocked: ['info', 'blocked'], unblocked: ['info', 'unblocked'],
+      transfer_offered: ['user-check', 'offered the chat to'], transfer_requested: ['user-check', 'asked for the chat'],
+      transferred: ['user-check', 'accepted the handover:'], transfer_declined: ['user-check', 'declined the handover'],
+      transfer_cancelled: ['user-check', 'withdrew the handover'], taken_over: ['user-check', 'took over the chat from']
     };
     function who(item) { return item.user_id === ME.id ? 'You' : (item.actor || 'Someone'); }
     function itemNode(it) {
@@ -1428,7 +1509,7 @@
         } else {
           icon(d ? d[0] : 'info', e);
           el('b', '', who(it), e);
-          e.appendChild(document.createTextNode(' ' + (d ? d[1] : it.type) + ((it.type === 'blocked' || it.type === 'unblocked') && it.detail ? ' ' + it.detail : '')));
+          e.appendChild(document.createTextNode(' ' + (d ? d[1] : it.type) + (/^(blocked|unblocked|transfer_offered|transferred|taken_over)$/.test(it.type) && it.detail ? ' ' + it.detail : '')));
         }
         var tm = el('time', '', '· ' + clock(it.created_at), e);
         tm.dateTime = it.created_at; tm.title = fullTime(it.created_at);
@@ -1515,7 +1596,7 @@
       if (!initial) { p.after_id = S.lastId; p.after_event = S.lastEvent; }
       api('messages', p).then(function (j) {
         if (gen !== S.gen) return;
-        var prevStatus = S.data && S.data.status, prevDeleted = S.data && S.data.deleted_at, prevAssigned = S.data && S.data.assigned_user_id;
+        var prevStatus = S.data && S.data.status, prevDeleted = S.data && S.data.deleted_at, prevAssigned = S.data && S.data.assigned_user_id, prevTransfer = S.data && tSig(S.data);
         var prevRead = S.data && S.data.visitor_read_id;
         S.data = j.conversation;
         var items = toItems(j);
@@ -1529,7 +1610,7 @@
           scrollBottom();
         } else {
           addItems(items);
-          if (prevStatus !== S.data.status || prevDeleted !== S.data.deleted_at || prevAssigned !== S.data.assigned_user_id) renderHeader();
+          if (prevStatus !== S.data.status || prevDeleted !== S.data.deleted_at || prevAssigned !== S.data.assigned_user_id || prevTransfer !== tSig(S.data)) renderHeader();
           else renderInfo(S.data);
           if (prevRead !== S.data.visitor_read_id) S.items.forEach(function (it) { if (it.kind === 'msg' && it._node) setSeen(it._node, it.id); });
         }
@@ -1605,7 +1686,7 @@
       }
       Heartbeat.stopTyping();
       var convId = S.conv, gen = S.gen;
-      api('reply', { conversation_id: convId, body: text, client_id: cid, last_seen_id: S.lastId, force: force ? 1 : 0, ack_owner: S.ackOwner ? 1 : 0 }, 'POST').then(function (j) {
+      api('reply', { conversation_id: convId, body: text, client_id: cid, last_seen_id: S.lastId, force: force ? 1 : 0 }, 'POST').then(function (j) {
         // Sent: a draft saved by an earlier failed attempt of this text must not come back.
         if (store('lc_draft_' + convId) === text) store('lc_draft_' + convId, null);
         if (gen !== S.gen) return;
@@ -1619,16 +1700,20 @@
         if (e.message !== 'deleted' && e.message !== 'not_found' && !store('lc_draft_' + convId)) store('lc_draft_' + convId, text);
         if (gen !== S.gen) return;
         var pp = S.pending[cid];
+        if (e.message === 'assigned_to_other') {
+          if (pp) { pp.node.remove(); delete S.pending[cid]; }
+          toast((e.data && e.data.assigned_to || 'Another agent') + ' is handling this chat, so your message was not sent. It is kept as a draft.', 'error');
+          loadMessages(false); loadList();
+          return;
+        }
         if (e.message === 'conflict') {
           // Another agent answered since we last looked: don't send twice.
           if (pp) { pp.node.remove(); delete S.pending[cid]; }
           if (V.input && !V.input.value) { V.input.value = text; grow(); }
           var by = (e.data && e.data.replied_by || []).join(', ');
-          var owner = e.data && e.data.assigned_to;
-          var why = by ? by + ' replied while you were typing. Read their reply first — your message was not sent.'
-            : (owner || 'Another agent') + ' is handling this conversation. Your message was not sent.';
+          var why = by + ' replied while you were typing. Read their reply first — your message was not sent.';
           showBanner('warn', 'users', why, [
-            { label: 'Send anyway', cls: 'primary sm', fn: function () { V.banner.hidden = true; if (!by) S.ackOwner = true; if (V.input) { V.input.value = ''; grow(); } var c2 = uid(); S.pending[c2] = { text: text, node: pendingNode(text) }; V.list.appendChild(S.pending[c2].node); scrollBottom(); sendReply(true, c2); } },
+            { label: 'Send anyway', cls: 'primary sm', fn: function () { V.banner.hidden = true; if (V.input) { V.input.value = ''; grow(); } var c2 = uid(); S.pending[c2] = { text: text, node: pendingNode(text) }; V.list.appendChild(S.pending[c2].node); scrollBottom(); sendReply(true, c2); } },
             { label: 'Dismiss', fn: function () { V.banner.hidden = true; } }
           ]);
           loadMessages(false);
@@ -1646,6 +1731,77 @@
       });
     }
 
+    function transferBanner(c) {
+      var t = c.transfer, acts = [];
+      var text;
+      if (t.kind === 'offer') {
+        if (t.for_me) {
+          text = t.by + ' wants to hand you this chat. ' + (t.from ? t.from + ' keeps it' : 'It stays unassigned') + ' until you accept.';
+          acts.push({ label: 'Accept', cls: 'primary sm', fn: function () { answerTransfer(t, true); } });
+          acts.push({ label: 'Decline', fn: function () { answerTransfer(t, false); } });
+        } else {
+          text = 'Waiting for ' + t.to + ' to accept this chat. ' + (t.from ? (t.from_id === ME.id ? 'You keep' : t.from + ' keeps') + ' it until then.' : '');
+        }
+      } else {
+        if (t.can_answer && !t.by_me) {
+          text = t.by + ' asks for this chat.';
+          acts.push({ label: 'Hand over', cls: 'primary sm', fn: function () { answerTransfer(t, true); } });
+          acts.push({ label: 'Decline', fn: function () { answerTransfer(t, false); } });
+        } else {
+          text = (t.by_me ? 'You asked ' : t.by + ' asked ') + (t.from || 'the owner') + ' for this chat. Waiting for an answer.';
+        }
+      }
+      if (t.note) text += ' “' + t.note + '”';
+      if (t.can_cancel && !(t.for_me && t.kind === 'offer')) acts.push({ label: t.by_me ? 'Withdraw' : 'Cancel', fn: function () { cancelTransfer(t); } });
+      showBanner('info', 'user-check', text, acts);
+    }
+    function afterTransfer() { loadMessages(false); loadList(); }
+    function answerTransfer(t, accept) {
+      api('transfer_answer', { id: t.id, accept: accept ? 1 : 0 }, 'POST').then(function () {
+        toast(accept ? (t.kind === 'offer' ? 'This chat is now yours' : 'Chat handed to ' + t.to) : 'Declined');
+        afterTransfer();
+      }, function (e) { toast(e.message === 'stale' || e.message === 'not_pending' ? 'This handover is no longer valid.' : 'Could not answer. ' + errText(e), 'error'); afterTransfer(); });
+    }
+    function cancelTransfer(t) {
+      api('transfer_cancel', { id: t.id }, 'POST').then(function () { toast('Handover withdrawn'); afterTransfer(); },
+        function (e) { toast('Could not cancel. ' + errText(e), 'error'); afterTransfer(); });
+    }
+    function requestChat(b) {
+      busy(b, true);
+      api('request_chat', { conversation_id: S.conv }, 'POST').then(function () {
+        toast('Request sent to ' + (S.data.assigned_to || 'the owner') + '. You’ll be notified when they answer.');
+        afterTransfer();
+      }, function (e) { busy(b, false); toast(e.message === 'transfer_pending' ? 'A handover for this chat is already waiting for an answer.' : 'Could not send the request. ' + errText(e), 'error'); afterTransfer(); });
+    }
+    function takeOver(b) {
+      confirmDialog({ title: 'Take over this chat?', ok: 'Take over', body: (S.data.assigned_to || 'The current agent') + ' will no longer be able to reply. The change is shown in the activity log.' }).then(function (ok) {
+        if (!ok) return;
+        if (b) busy(b, true);
+        api('take_over', { conversation_id: S.conv }, 'POST').then(function () { toast('The chat is now yours'); afterTransfer(); },
+          function (e) { if (b) busy(b, false); toast('Could not take over. ' + errText(e), 'error'); afterTransfer(); });
+      });
+    }
+    function assignChoice(target, cur, sel) {
+      var name = (S.data.team.filter(function (m) { return m.id === target; })[0] || {}).name || 'them';
+      sel.value = cur; // the select only changes once the server agrees
+      if (target === cur) return;
+      if (target === ME.id && cur && cur !== ME.id) return IS_ADMIN ? takeOver(null) : requestChat(sel);
+      if (target === ME.id || target === 0) return assign(target, cur, sel);
+      confirmDialog({
+        title: 'Hand this chat to ' + name + '?', ok: 'Send to ' + name,
+        body: name + ' gets a notification and must accept. ' + (cur ? (cur === ME.id ? 'You keep' : S.data.assigned_to + ' keeps') + ' the chat until then.' : '')
+      }).then(function (ok) {
+        if (!ok) return;
+        sel.disabled = true;
+        api('transfer', { conversation_id: S.conv, user_id: target }, 'POST').then(function () {
+          toast('Sent to ' + name + '. You’ll be notified when they answer.');
+          afterTransfer();
+        }, function (e) {
+          toast(e.message === 'transfer_pending' ? 'A handover for this chat is already waiting for an answer.' : 'Could not hand over. ' + errText(e), 'error');
+          afterTransfer();
+        }).then(function () { sel.disabled = false; });
+      });
+    }
     function toggleStatus(b) {
       var next = S.data.status === 'open' ? 'closed' : 'open';
       busy(b, true);
@@ -1726,6 +1882,7 @@
       active: function () { return true; },
       open: function (id) { open(id); },
       viewing: function () { return S.conv; },
+      refresh: function (cid) { loadList(); if (S.conv && (!cid || cid === S.conv)) loadMessages(false); },
       onHeartbeat: function (j, prev) {
         if (S.conv && !S.data) return;
         if (S.conv && j.viewing === S.conv) renderPresence(j.viewers);

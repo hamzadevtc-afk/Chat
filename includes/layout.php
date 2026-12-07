@@ -81,7 +81,7 @@ function layout_start(string $title, string $active, array $u, string $bodyClass
 </head>
 <body class="<?= e($bodyClass) ?>" data-page="<?= e($active) ?>" data-title="<?= e($title . ' — ' . $app) ?>" data-admin="<?= is_admin($u) ? '1' : '0' ?>">
 <?= icon_sprite() ?>
-<script>window.LC_BOOT=<?= json_encode($boot, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT) ?>;</script>
+<script nonce="<?= csp_nonce() ?>">window.LC_BOOT=<?= json_encode($boot, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT) ?>;</script>
 <a class="skip" href="#main">Skip to content</a>
 <header class="topbar">
   <button class="icon-btn menu-btn" type="button" aria-label="Open menu" aria-expanded="false" data-toggle-sidebar><?= icon('menu') ?></button>
@@ -199,7 +199,7 @@ function layout_end(array $scripts = []): void
     </div>
   </form>
 </dialog>
-<?php foreach ($scripts as $s): ?><script><?= $s ?></script><?php endforeach; ?>
+<?php foreach ($scripts as $s): ?><script nonce="<?= csp_nonce() ?>"><?= $s ?></script><?php endforeach; ?>
 <script src="assets/admin.js?v=<?= APP_VERSION ?>"></script>
 </body></html>
 <?php

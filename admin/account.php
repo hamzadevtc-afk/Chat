@@ -24,7 +24,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     if (!$errors) {
         q('UPDATE users SET name = ? WHERE id = ?', [$name, $u['id']]);
         if ($new !== '') {
-            q('UPDATE users SET password_hash = ? WHERE id = ?', [password_hash($new, PASSWORD_DEFAULT), $u['id']]);
+            $newHash = password_hash($new, PASSWORD_DEFAULT);
+            q('UPDATE users SET password_hash = ? WHERE id = ?', [$newHash, $u['id']]);
+            $_SESSION['pwv'] = password_fingerprint($newHash); // stay signed in here; other devices are signed out
             session_regenerate_id(true);
         }
         flash('Account updated.');

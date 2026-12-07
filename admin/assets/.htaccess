@@ -1,0 +1,10 @@
+# Dashboard styles, script and icons. The pages load admin.css / admin.js with ?v=<version>,
+# so browsers can keep them for a long time: a new version has a new address.
+<IfModule mod_headers.c>
+  <FilesMatch "\.(css|js)$">
+    Header set Cache-Control "public, max-age=31536000, immutable"
+  </FilesMatch>
+  <FilesMatch "\.(png|svg|ico)$">
+    Header set Cache-Control "public, max-age=604800"
+  </FilesMatch>
+</IfModule>

@@ -62,6 +62,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             'client_ip_header' => ($_POST['cloudflare'] ?? '') === '1' ? 'HTTP_CF_CONNECTING_IP' : '',
             'debug'            => false,
         ];
+        // Only a database on this server: otherwise anyone who reached install.php before you could point
+        // your site at their own database, or use the form to probe other servers. For a remote database,
+        // write config.php yourself (see config.sample.php).
+        if (!in_array(strtolower($newConfig['db_host']), ['localhost', '127.0.0.1', '::1'], true)) $errors[] = 'MySQL host must be localhost (the database on this server). For a database elsewhere, create config.php from config.sample.php instead.';
+        if ($newConfig['db_port'] < 1 || $newConfig['db_port'] > 65535) $errors[] = 'Enter a valid port.';
         if (!preg_match('~^https?://~i', $newConfig['base_url'])) $errors[] = 'Site address must start with https://';
         if ($newConfig['db_name'] === '' || $newConfig['db_user'] === '') $errors[] = 'Enter the database name and user.';
         if (!$errors) {
@@ -70,8 +75,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 db()->query('SELECT 1');
             } catch (Throwable $ex) {
                 error_log('install db test: ' . $ex->getMessage());
-                $msg = preg_replace('/^SQLSTATE\[[^\]]*\]\s*/', '', $ex->getMessage());
-                $errors[] = 'Could not connect to the database: ' . $msg;
+                $msg = $ex->getMessage();
+                // The server's own error text stays in the log (it can reveal details about the server).
+                $errors[] = str_contains($msg, '1049') ? 'Could not connect: that database name does not exist.'
+                    : (str_contains($msg, '1045') ? 'Could not connect: access denied for that user and password.' : 'Could not connect to the database. Check the details and try again.');
                 if (str_contains($msg, '1045')) {
                     $errors[] = 'Access denied usually means the password does not match, or the browser autofilled a saved password into the database password box. '
                         . 'Reset the database user\'s password in your hosting panel, then paste it here. Names are case-sensitive. '

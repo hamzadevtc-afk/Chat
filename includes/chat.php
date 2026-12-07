@@ -12,7 +12,8 @@ const TRASH_RETENTION_DEFAULT = 30; // days; 0 = keep deleted conversations fore
 /** Activity types shown in the conversation timeline (never sent to visitors). */
 function event_types(): array
 {
-    return ['joined', 'left', 'replied', 'assigned', 'unassigned', 'closed', 'reopened', 'deleted', 'restored', 'blocked', 'unblocked'];
+    return ['joined', 'left', 'replied', 'assigned', 'unassigned', 'closed', 'reopened', 'deleted', 'restored', 'blocked', 'unblocked',
+        'transfer_offered', 'transfer_requested', 'transferred', 'transfer_declined', 'transfer_cancelled', 'taken_over'];
 }
 
 function log_event(int $convId, ?array $u, string $type, ?string $detail = null): void
@@ -97,8 +98,13 @@ function touch_viewer(int $convId, array $u, bool $typing): void
         return;
     }
     $typingSql = $typing ? 'UTC_TIMESTAMP()' : 'NULL';
-    $n = q("UPDATE conversation_viewers SET last_seen_at = UTC_TIMESTAMP(), typing_at = $typingSql WHERE conversation_id = ? AND user_id = ?",
-        [$convId, $u['id']])->rowCount();
+    $row = q('SELECT last_seen_at >= (UTC_TIMESTAMP() - INTERVAL 5 SECOND) AS fresh, typing_at IS NOT NULL AS typing
+              FROM conversation_viewers WHERE conversation_id = ? AND user_id = ?', [$convId, $u['id']])->fetch();
+    if ($row && (int)$row['fresh'] === 1 && (bool)(int)$row['typing'] === $typing && !$typing) {
+        return; // nothing changed: skip the write (presence is good for VIEWER_STALE_SECONDS)
+    }
+    $n = $row ? q("UPDATE conversation_viewers SET last_seen_at = UTC_TIMESTAMP(), typing_at = $typingSql WHERE conversation_id = ? AND user_id = ?",
+        [$convId, $u['id']])->rowCount() : 0;
     if ($n === 0) {
         // INSERT IGNORE: a parallel request may have inserted it a moment ago.
         $ins = q("INSERT IGNORE INTO conversation_viewers (conversation_id, user_id, joined_at, last_seen_at, typing_at)

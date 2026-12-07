@@ -18,7 +18,8 @@ require __DIR__ . '/../includes/bootstrap.php';
 
 const MSG_MAX = 2000;
 const MSG_PER_MIN = 20;
-const NEW_CONV_PER_HOUR = 5;
+const NEW_CONV_PER_HOUR = 5;          // per visitor network (IPv6: per /64) per website
+const NEW_CONV_PER_PROJECT_HOUR = 300; // per website, all visitors together (config: new_chats_per_hour)
 const PAGE = 50;
 
 header('Content-Type: application/json; charset=utf-8');
@@ -221,8 +222,9 @@ function action_send(array $project, array $settings): never
     if ($email && blocked_reason('', $email) !== null) {
         json_err('blocked', 403);
     }
-    $pageUrl = mb_substr(trim((string)($in['page_url'] ?? '')), 0, 1000) ?: null;
-    $referrer = mb_substr(trim((string)($in['referrer'] ?? '')), 0, 1000) ?: null;
+    // Only http(s) addresses: these become links in the dashboard.
+    $pageUrl = clean_url($in['page_url'] ?? '', 1000) ?: null;
+    $referrer = clean_url($in['referrer'] ?? '', 1000) ?: null;
     $ip = client_ip();
     $ua = mb_substr((string)($_SERVER['HTTP_USER_AGENT'] ?? ''), 0, 255) ?: null;
     $online = project_online($pid);
@@ -263,6 +265,14 @@ function action_send(array $project, array $settings): never
     // A visitor whose earlier chat was moved to the Trash already passed these checks.
     $known = !$conv && preg_match('/^[a-f0-9]{64}$/', (string)($in['token'] ?? ''))
         && q('SELECT 1 FROM conversations WHERE project_id = ? AND visitor_token = ?', [$pid, (string)$in['token']])->fetchColumn();
+    if (!$conv && $known) {
+        // A visitor whose earlier chat was moved to the Trash: they passed Cloudflare before, but the
+        // chat box must still be a real one (a pass), so a deleted spammer's token is no shortcut.
+        if (pass_age((string)($in['pass'] ?? ''), $pid) === null && !(!isset($in['pass']) && time() < (int)setting('pass_grace_until', '0'))) {
+            json_err('bad_pass', 403);
+        }
+        $trust = json_encode(['bot' => 'returning']);
+    }
     if (!$conv && !$known) {
         if (!isset($in['pass']) && time() < (int)setting('pass_grace_until', '0')) {
             // An older copy of the chat box (from before the pass existed), during the upgrade grace period.
@@ -293,9 +303,14 @@ function action_send(array $project, array $settings): never
             }
         }
         if (!$conv) {
-            $recent = (int)q('SELECT COUNT(*) FROM conversations WHERE project_id = ? AND ip_address = ? AND created_at >= (UTC_TIMESTAMP() - INTERVAL 1 HOUR)',
-                [$pid, $ip])->fetchColumn();
-            if ($recent >= NEW_CONV_PER_HOUR) {
+            // Serialise new chats per visitor network so parallel requests can't slip past the count.
+            $bucket = ip_bucket($ip);
+            q('SELECT GET_LOCK(?, 5)', ['lc_new_' . $pid . '_' . md5($bucket)]);
+            $recent = (int)q('SELECT COUNT(*) FROM conversations WHERE project_id = ? AND ip_bucket = ? AND created_at >= (UTC_TIMESTAMP() - INTERVAL 1 HOUR)',
+                [$pid, $bucket])->fetchColumn();
+            // ...and a ceiling per website, so a botnet can't flood the inbox either.
+            $all = (int)q('SELECT COUNT(*) FROM conversations WHERE project_id = ? AND created_at >= (UTC_TIMESTAMP() - INTERVAL 1 HOUR)', [$pid])->fetchColumn();
+            if ($recent >= NEW_CONV_PER_HOUR || $all >= (int)cfg('new_chats_per_hour', NEW_CONV_PER_PROJECT_HOUR)) {
                 $pdo->rollBack();
                 json_err('rate_limited', 429);
             }
@@ -308,9 +323,9 @@ function action_send(array $project, array $settings): never
                 json_err('email_required', 422);
             }
             $token = random_hex(32);
-            q('INSERT INTO conversations (project_id, visitor_token, visitor_name, visitor_email, page_url, referrer, ip_address, user_agent, status, last_message_at, created_at, trust_json)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, \'open\', UTC_TIMESTAMP(), UTC_TIMESTAMP(), ?)',
-                [$pid, $token, $name, $email, $pageUrl, $referrer, $ip, $ua, $trust]);
+            q('INSERT INTO conversations (project_id, visitor_token, visitor_name, visitor_email, page_url, referrer, ip_address, ip_bucket, user_agent, status, last_message_at, created_at, trust_json)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, \'open\', UTC_TIMESTAMP(), UTC_TIMESTAMP(), ?)',
+                [$pid, $token, $name, $email, $pageUrl, $referrer, $ip, $bucket, $ua, $trust]);
             $convId = (int)$pdo->lastInsertId();
         } else {
             $convId = (int)$conv['id'];

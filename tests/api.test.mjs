@@ -26,7 +26,7 @@ after(() => {
 
 /* ---------------- install + schema ---------------- */
 test('installer ran migrations to the latest schema', () => {
-  assert.equal(one(E.cfg, "SELECT value FROM settings WHERE name='schema_version'").value, '5');
+  assert.equal(one(E.cfg, "SELECT value FROM settings WHERE name='schema_version'").value, '6');
   for (const t of ['conversation_events', 'conversation_viewers', 'audit_log']) {
     assert.equal(sql(E.cfg, `SHOW TABLES LIKE '${t}'`).length, 1, t);
   }
@@ -193,34 +193,25 @@ test('Trash is admin-only through the API too', async () => {
   assert.equal((await admin.api('messages', { conversation_id: cid })).status, 200);
 });
 
-test('replying over a colleague\'s assignment needs force; retries after delete return the stored reply', async () => {
+test('only the assigned agent can reply; retries after delete return the stored reply', async () => {
   const v = new Visitor(base, E.keys.Alpha, ORIGIN, '10.9.0.2');
   await v.send('who helps me?');
   const cid = +one(E.cfg, `SELECT id FROM conversations WHERE visitor_token='${v.token}'`).id;
   assert.equal((await sam.api('reply', { conversation_id: cid, body: 'Sam here', client_id: 'r2-sam-0001' }, 'POST')).status, 200);
-  const r = await kim.api('reply', { conversation_id: cid, body: 'Kim too', client_id: 'r2-kim-0001' }, 'POST');
-  assert.equal(r.status, 409);
-  assert.equal(r.json.assigned_to, 'Sam Agent');
-  assert.equal((await kim.api('reply', { conversation_id: cid, body: 'Kim too', client_id: 'r2-kim-0001', force: 1 }, 'POST')).status, 200);
+  for (const [who, c] of [[kim, kim], [admin, admin]]) {
+    const r = await who.api('reply', { conversation_id: cid, body: 'me too', client_id: 'r2-x-' + Math.random().toString(36).slice(2, 8), force: 1, ack_owner: 1 }, 'POST');
+    assert.equal(r.status, 423, 'locked even with force');
+    assert.equal(r.json.error, 'assigned_to_other');
+    assert.equal(r.json.assigned_to, 'Sam Agent');
+  }
+  const k = (await kim.api('messages', { conversation_id: cid })).json.conversation;
+  assert.equal(k.can_reply, false);
+  assert.equal((await sam.api('messages', { conversation_id: cid })).json.conversation.can_reply, true);
   await admin.api('delete_conversation', { conversation_id: cid }, 'POST');
   const again = await sam.api('reply', { conversation_id: cid, body: 'Sam here', client_id: 'r2-sam-0001' }, 'POST');
   assert.equal(again.status, 200);
   assert.equal(again.json.duplicate, true);
-  assert.equal(+one(E.cfg, `SELECT COUNT(*) n FROM messages WHERE conversation_id=${cid} AND sender='agent'`).n, 2);
-});
-
-test('owner warning: not for admins, once per acknowledgement, not when the owner is away', async () => {
-  const v = new Visitor(base, E.keys.Alpha, ORIGIN, '10.9.0.5');
-  await v.send('owner rules');
-  const cid = +one(E.cfg, `SELECT id FROM conversations WHERE visitor_token='${v.token}'`).id;
-  await sam.api('reply', { conversation_id: cid, body: 'mine now', client_id: 'r3-sam-0001' }, 'POST');
-  assert.equal((await admin.api('reply', { conversation_id: cid, body: 'admin note', client_id: 'r3-adm-0001' }, 'POST')).status, 200);
-  assert.equal((await kim.api('reply', { conversation_id: cid, body: 'k1', client_id: 'r3-kim-0001' }, 'POST')).status, 409);
-  assert.equal((await kim.api('reply', { conversation_id: cid, body: 'k1', client_id: 'r3-kim-0001', ack_owner: 1 }, 'POST')).status, 200);
-  assert.equal((await kim.api('reply', { conversation_id: cid, body: 'k2', client_id: 'r3-kim-0002', ack_owner: 1 }, 'POST')).status, 200);
-  sql(E.cfg, "UPDATE users SET is_away=1 WHERE name='Sam Agent'");
-  assert.equal((await kim.api('reply', { conversation_id: cid, body: 'k3', client_id: 'r3-kim-0003' }, 'POST')).status, 200);
-  sql(E.cfg, "UPDATE users SET is_away=0 WHERE name='Sam Agent'");
+  assert.equal(+one(E.cfg, `SELECT COUNT(*) n FROM messages WHERE conversation_id=${cid} AND sender='agent'`).n, 1);
 });
 
 test('a lost first-send response retried after an agent replied finds the same conversation', async () => {
@@ -296,21 +287,20 @@ test('agent reply is idempotent and refuses to answer over a colleague', async (
   const r1b = await sam.api('reply', { conversation_id: cid, body: 'Sam here', client_id: 'samreply-0001', last_seen_id: seenId }, 'POST');
   assert.equal(r1b.json.duplicate, true);
   assert.equal(r1b.json.message.id, r1.json.message.id);
-  // Kim composed against an older view → conflict, not a double answer
+  // Kim composed against an older view → refused: Sam's first reply made it his chat
   const k = await kim.api('reply', { conversation_id: cid, body: 'Kim here', client_id: 'kimreply-0001', last_seen_id: seenId }, 'POST');
   assert.equal(k.status, 409);
   assert.deepEqual(k.json.replied_by, ['Sam Agent']);
+  assert.equal((await kim.api('reply', { conversation_id: cid, body: 'Kim here', client_id: 'kimreply-0001', last_seen_id: seenId, force: 1 }, 'POST')).status, 423);
   assert.equal(+one(E.cfg, `SELECT COUNT(*) n FROM messages WHERE client_id='kimreply-0001'`).n, 0);
-  const kf = await kim.api('reply', { conversation_id: cid, body: 'Kim here', client_id: 'kimreply-0001', last_seen_id: seenId, force: 1 }, 'POST');
-  assert.equal(kf.status, 200);
   // first reply auto-assigns + logs events
   const d = (await admin.api('messages', { conversation_id: cid })).json;
   assert.equal(d.conversation.assigned_to, 'Sam Agent');
   assert.ok(d.events.some(e => e.type === 'assigned' && e.detail === 'Sam Agent'));
-  assert.equal(d.events.filter(e => e.type === 'replied').length, 2); // Sam + Kim, once each
+  assert.equal(d.events.filter(e => e.type === 'replied').length, 1);
 });
 
-test('assignment rules: agents take or release only; admins assign; stale changes refused', async () => {
+test('assignment rules: take or release directly; giving a chat to someone is a handover', async () => {
   const v = new Visitor(base, E.keys.Alpha, ORIGIN, '10.5.0.2');
   await v.send('assign me');
   const cid = +one(E.cfg, `SELECT id FROM conversations WHERE visitor_token='${v.token}'`).id;
@@ -318,13 +308,79 @@ test('assignment rules: agents take or release only; admins assign; stale change
   assert.equal((await kim.api('assign', { conversation_id: cid, user_id: E.ids.kim }, 'POST')).status, 403);
   assert.equal((await kim.api('assign', { conversation_id: cid, user_id: 0 }, 'POST')).status, 403);
   assert.equal((await admin.api('assign', { conversation_id: cid, user_id: E.ids.kim, expect: 0 }, 'POST')).status, 409);
-  assert.equal((await admin.api('assign', { conversation_id: cid, user_id: E.ids.olly }, 'POST')).status, 422, 'olly has no access to Alpha');
-  assert.equal((await admin.api('assign', { conversation_id: cid, user_id: E.ids.kim, expect: E.ids.sam }, 'POST')).status, 200);
-  assert.equal((await kim.api('assign', { conversation_id: cid, user_id: 0 }, 'POST')).status, 200);
+  assert.equal((await admin.api('assign', { conversation_id: cid, user_id: E.ids.kim, expect: E.ids.sam }, 'POST')).json.error, 'use_transfer');
+  assert.equal((await admin.api('transfer', { conversation_id: cid, user_id: E.ids.olly }, 'POST')).status, 422, 'olly has no access to Alpha');
+  assert.equal((await sam.api('assign', { conversation_id: cid, user_id: 0 }, 'POST')).status, 200);
   const ev = (await admin.api('messages', { conversation_id: cid })).json.events.map(e => e.type + ':' + (e.detail || ''));
-  assert.deepEqual(ev.filter(x => /assigned/.test(x)), ['assigned:Sam Agent', 'assigned:Kim Agent', 'unassigned:Kim Agent']);
+  assert.deepEqual(ev.filter(x => /assigned/.test(x)), ['assigned:Sam Agent', 'unassigned:Sam Agent']);
   const mine = await sam.api('conversations', { status: 'unassigned', project_id: E.pj.Alpha });
   assert.ok(mine.json.conversations.some(c => c.id === cid));
+});
+
+test('handover offer: the owner keeps the chat until the colleague accepts', async () => {
+  const v = new Visitor(base, E.keys.Alpha, ORIGIN, '10.5.1.1');
+  await v.send('hand me over');
+  const cid = +one(E.cfg, `SELECT id FROM conversations WHERE visitor_token='${v.token}'`).id;
+  await sam.api('reply', { conversation_id: cid, body: 'Sam has it', client_id: 'ho-sam-0001' }, 'POST');
+  assert.equal((await kim.api('transfer', { conversation_id: cid, user_id: E.ids.kim }, 'POST')).status, 403, 'not the owner');
+  assert.equal((await sam.api('transfer', { conversation_id: cid, user_id: E.ids.sam }, 'POST')).status, 422, 'to yourself');
+  const o = await sam.api('transfer', { conversation_id: cid, user_id: E.ids.kim, note: 'billing question' }, 'POST');
+  assert.equal(o.status, 200);
+  assert.equal((await sam.api('transfer', { conversation_id: cid, user_id: E.ids.kim }, 'POST')).json.error, 'transfer_pending');
+  // still Sam's: Kim can't reply yet; Sam can
+  assert.equal((await kim.api('reply', { conversation_id: cid, body: 'early', client_id: 'ho-kim-0001' }, 'POST')).status, 423);
+  assert.equal((await sam.api('reply', { conversation_id: cid, body: 'still me', client_id: 'ho-sam-0002' }, 'POST')).status, 200);
+  // Kim is told (heartbeat), Sam sees it waiting
+  const hb = (await kim.api('heartbeat', {}, 'POST')).json;
+  const t = hb.transfers.find(x => x.conversation_id === cid);
+  assert.equal(t.kind, 'offer'); assert.equal(t.by, 'Sam Agent'); assert.equal(t.note, 'billing question'); assert.equal(t.can_answer, true);
+  const sv = (await sam.api('messages', { conversation_id: cid })).json.conversation.transfer;
+  assert.equal(sv.to, 'Kim Agent'); assert.equal(sv.by_me, true); assert.equal(sv.can_answer, false);
+  assert.equal((await sam.api('transfer_answer', { id: t.id, accept: 1 }, 'POST')).status, 403, 'only Kim can accept');
+  assert.equal((await kim.api('transfer_answer', { id: t.id, accept: 1 }, 'POST')).json.status, 'accepted');
+  assert.equal(+one(E.cfg, `SELECT assigned_user_id a FROM conversations WHERE id=${cid}`).a, E.ids.kim);
+  assert.equal((await kim.api('transfer_answer', { id: t.id, accept: 1 }, 'POST')).json.error, 'not_pending');
+  assert.equal((await kim.api('reply', { conversation_id: cid, body: 'Kim now', client_id: 'ho-kim-0002' }, 'POST')).status, 200);
+  assert.equal((await sam.api('reply', { conversation_id: cid, body: 'old owner', client_id: 'ho-sam-0003' }, 'POST')).status, 423);
+  const upd = (await sam.api('heartbeat', {}, 'POST')).json.transfer_updates;
+  assert.ok(upd.some(x => x.id === t.id && x.status === 'accepted' && x.decided_by === 'Kim Agent'));
+  const ev = (await admin.api('messages', { conversation_id: cid })).json.events.map(e => e.type + ':' + (e.detail || ''));
+  assert.ok(ev.includes('transfer_offered:Kim Agent'));
+  assert.ok(ev.includes('transferred:Sam Agent → Kim Agent'));
+  // a declined offer leaves the chat where it was
+  const o2 = await kim.api('transfer', { conversation_id: cid, user_id: E.ids.sam }, 'POST');
+  assert.equal((await sam.api('transfer_answer', { id: o2.json.transfer_id, accept: 0 }, 'POST')).json.status, 'declined');
+  assert.equal(+one(E.cfg, `SELECT assigned_user_id a FROM conversations WHERE id=${cid}`).a, E.ids.kim);
+});
+
+test('handover request: a colleague asks, the owner (or an admin) decides; withdraw and stale cases', async () => {
+  const v = new Visitor(base, E.keys.Alpha, ORIGIN, '10.5.1.2');
+  await v.send('may I have Kim?');
+  const cid = +one(E.cfg, `SELECT id FROM conversations WHERE visitor_token='${v.token}'`).id;
+  assert.equal((await kim.api('request_chat', { conversation_id: cid }, 'POST')).json.error, 'unassigned');
+  await sam.api('reply', { conversation_id: cid, body: 'Sam', client_id: 'rq-sam-0001' }, 'POST');
+  assert.equal((await sam.api('request_chat', { conversation_id: cid }, 'POST')).json.error, 'already_yours');
+  assert.equal((await olly.api('request_chat', { conversation_id: cid }, 'POST')).status, 404, 'no access to the project');
+  const r = await kim.api('request_chat', { conversation_id: cid }, 'POST');
+  assert.equal(r.status, 200);
+  const t = (await sam.api('heartbeat', {}, 'POST')).json.transfers.find(x => x.conversation_id === cid);
+  assert.equal(t.kind, 'request'); assert.equal(t.by, 'Kim Agent');
+  // withdraw, then ask again
+  assert.equal((await sam.api('transfer_cancel', { id: t.id }, 'POST')).status, 403, 'only who asked (or an admin)');
+  assert.equal((await kim.api('transfer_cancel', { id: t.id }, 'POST')).json.status, 'cancelled');
+  assert.equal((await sam.api('heartbeat', {}, 'POST')).json.transfers.filter(x => x.conversation_id === cid).length, 0);
+  const r2 = await kim.api('request_chat', { conversation_id: cid }, 'POST');
+  // an admin may approve on the owner's behalf
+  assert.equal((await admin.api('transfer_answer', { id: r2.json.transfer_id, accept: 1 }, 'POST')).json.status, 'accepted');
+  assert.equal(+one(E.cfg, `SELECT assigned_user_id a FROM conversations WHERE id=${cid}`).a, E.ids.kim);
+  // stale: the chat changes hands before the answer
+  const r3 = await sam.api('request_chat', { conversation_id: cid }, 'POST');
+  assert.equal((await admin.api('take_over', { conversation_id: cid }, 'POST')).status, 200);
+  assert.equal(one(E.cfg, `SELECT status FROM chat_transfers WHERE id=${r3.json.transfer_id}`).status, 'expired');
+  assert.equal((await kim.api('transfer_answer', { id: r3.json.transfer_id, accept: 1 }, 'POST')).json.error, 'not_pending');
+  assert.equal((await kim.api('take_over', { conversation_id: cid }, 'POST')).status, 403, 'admins only');
+  const ev = (await admin.api('messages', { conversation_id: cid })).json.events.map(e => e.type);
+  assert.ok(['transfer_requested', 'transfer_cancelled', 'transferred', 'taken_over'].every(x => ev.includes(x)));
 });
 
 test('close/reopen are activity events, not visitor-visible system messages', async () => {
@@ -514,7 +570,7 @@ test('push: no push to whoever is looking at the chat; "Only my chats" is honour
   await kim.api('set_prefs', { only_mine: 1 }, 'POST');
   await sam.api('assign', { conversation_id: cid, user_id: E.ids.sam }, 'POST');
   got = await pushesFor(() => v.send('third'));
-  assert.deepEqual(Object.keys(got).sort(), ['admin', 'sam']);
+  assert.deepEqual(Object.keys(got).sort(), ['sam'], 'an assigned chat rings only its owner');
   await kim.api('set_prefs', { only_mine: 0 }, 'POST');
 });
 
@@ -524,6 +580,28 @@ test('push: a phone the push service no longer knows (410) is forgotten', async 
   delete pushStatus.kim;
   assert.equal(one(E.cfg, `SELECT COUNT(*) n FROM push_subscriptions WHERE user_id = ${E.ids.kim}`).n, 0);
   assert.equal(one(E.cfg, `SELECT COUNT(*) n FROM push_subscriptions WHERE user_id = ${E.ids.sam}`).n, 1);
+});
+
+test('handover notifications reach the person asked, on their phone', async () => {
+  const v = new Visitor(base, E.keys.Alpha, ORIGIN, '10.5.1.3');
+  await kim.api('push_subscribe', phones.kim.sub(), 'POST'); // Kim's phone was forgotten by the 410 test
+  await v.send('push me', { name: 'Hanna Handover' });
+  const cid = +one(E.cfg, `SELECT id FROM conversations WHERE visitor_token='${v.token}'`).id;
+  await sam.api('reply', { conversation_id: cid, body: 'Sam', client_id: 'hp-sam-0001' }, 'POST');
+  let got = await pushesFor(() => sam.api('transfer', { conversation_id: cid, user_id: E.ids.kim }, 'POST'));
+  assert.deepEqual(Object.keys(got), ['kim']);
+  const msg = phones.kim.decrypt(got.kim[0].body);
+  assert.equal(msg.title, 'Chat assigned to you');
+  assert.match(msg.body, /Sam Agent wants to hand you the chat with Hanna Handover/);
+  assert.equal(msg.url, 'inbox.php?c=' + cid);
+  const id = (await kim.api('heartbeat', {}, 'POST')).json.transfers.find(x => x.conversation_id === cid).id;
+  got = await pushesFor(() => kim.api('transfer_answer', { id, accept: 1 }, 'POST'));
+  assert.deepEqual(Object.keys(got), ['sam']);
+  assert.match(phones.sam.decrypt(got.sam[0].body).body, /Kim Agent accepted the chat with Hanna Handover/);
+  // a visitor message in an assigned chat rings only the owner
+  got = await pushesFor(() => v.send('are you there?'));
+  assert.deepEqual(Object.keys(got), ['kim']);
+  sql(E.cfg, `DELETE FROM push_subscriptions WHERE user_id = ${E.ids.kim}`);
 });
 
 test('push: test notification goes to this device only; log out stops this device', async () => {
@@ -621,7 +699,7 @@ test('an existing v1 database upgrades itself on the first request, idempotently
     assert.equal(p.json.messages.length, 1, 'system line is no longer shown to the visitor');
     const ev = one(cfg, "SELECT type, actor_name FROM conversation_events WHERE conversation_id=1");
     assert.deepEqual([ev.type, ev.actor_name], ['closed', 'Old Agent']);
-    assert.equal(one(cfg, "SELECT value FROM settings WHERE name='schema_version'").value, '5');
+    assert.equal(one(cfg, "SELECT value FROM settings WHERE name='schema_version'").value, '6');
     assert.equal(+one(cfg, 'SELECT last_visitor_message_id x FROM conversations WHERE id=1').x, 1);
     // run the migration again from scratch: no errors, no duplicate indexes
     sql(cfg, "DELETE FROM settings WHERE name='schema_version'");
@@ -846,3 +924,74 @@ test('Settings: save Cloudflare and ipapi keys; block from the list', async () =
 });
 
 test('visitor checks: teardown', () => { fake.close(); });
+
+/* ---------------- hardening ---------------- */
+test('visitor-supplied page and referrer links are http(s) only', async () => {
+  const v = new Visitor(base, E.keys.Alpha, ORIGIN, '10.12.0.1');
+  await v.send('xss?', { referrer: 'javascript:alert(document.cookie)', page_url: 'data:text/html,<script>alert(1)</script>' });
+  const c = one(E.cfg, `SELECT referrer, page_url FROM conversations WHERE visitor_token='${v.token}'`);
+  assert.equal(c.referrer, null);
+  assert.equal(c.page_url, null);
+});
+
+test('opening a chat from another site (no CSRF header) does not mark it read', async () => {
+  const v = new Visitor(base, E.keys.Alpha, ORIGIN, '10.12.0.2');
+  await v.send('unread please');
+  const cid = +one(E.cfg, `SELECT id FROM conversations WHERE visitor_token='${v.token}'`).id;
+  assert.equal((await sam.req(`/admin/api.php?action=messages&conversation_id=${cid}`)).status, 200);
+  assert.ok(+one(E.cfg, `SELECT unread_for_agent n FROM conversations WHERE id=${cid}`).n > 0);
+  await sam.api('messages', { conversation_id: cid });
+  assert.equal(+one(E.cfg, `SELECT unread_for_agent n FROM conversations WHERE id=${cid}`).n, 0);
+});
+
+test('IPv6 visitors are rate-limited per /64 network', async () => {
+  const mk = i => new Visitor(base, E.keys.Alpha, ORIGIN, `2001:db8:77:1::${i.toString(16)}`);
+  for (let i = 1; i <= 5; i++) assert.equal((await mk(i).send('v6 ' + i)).status, 200);
+  assert.equal((await mk(99).send('v6 rotated')).json.error, 'rate_limited');
+  assert.equal((await new Visitor(base, E.keys.Alpha, ORIGIN, '2001:db8:77:2::1').send('other network')).status, 200);
+});
+
+test('a deleted chat\'s token is no shortcut past the pass', async () => {
+  const v = new Visitor(base, E.keys.Alpha, ORIGIN, '10.12.0.3');
+  await v.send('first');
+  const cid = +one(E.cfg, `SELECT id FROM conversations WHERE visitor_token='${v.token}'`).id;
+  await admin.api('delete_conversation', { conversation_id: cid }, 'POST');
+  assert.equal((await v.call('send', { token: v.token, body: 'no pass', client_id: 'tok-nopass-1', pass: '' })).json.error, 'bad_pass');
+  assert.equal((await v.send('with pass', { pass: (await v.call('config')).json.pass })).status, 200);
+});
+
+test('changing a password signs out the user\'s other sessions', async () => {
+  const other = new Client(base);
+  await other.login('kim@example.test', 'agentpass123');
+  assert.equal((await other.api('heartbeat', {}, 'POST')).status, 200);
+  const page = await kim.page('/admin/account.php');
+  const csrf = page.text.match(/name="_csrf" value="([^"]+)"/)[1];
+  await kim.req('/admin/account.php', { method: 'POST', form: { _csrf: csrf, name: 'Kim Agent', current_password: 'agentpass123', new_password: 'agentpass456', confirm_password: 'agentpass456' } });
+  assert.equal((await other.api('heartbeat', {}, 'POST')).status, 401, 'old device signed out');
+  assert.equal((await kim.api('heartbeat', {}, 'POST')).status, 200, 'this device stays signed in');
+  sql(E.cfg, `UPDATE users SET password_hash = '${execFileSync('php', ['-r', "echo password_hash('agentpass123', PASSWORD_DEFAULT);"]).toString()}' WHERE id = ${E.ids.kim}`);
+  await kim.login('kim@example.test', 'agentpass123');
+});
+
+test('one account locks after many failures from many addresses', async () => {
+  const fails = Array.from({ length: 40 }, (_, i) => i);
+  for (const i of fails) {
+    const c = new Client(base); c.headers = { 'x-test-ip': `10.13.${i}.9` };
+    await c.page('/admin/login.php');
+    await c.req('/admin/login.php', { method: 'POST', form: { _csrf: c.csrf, email: 'olly@example.test', password: 'wrong-' + i } });
+  }
+  const c = new Client(base); c.headers = { 'x-test-ip': '10.13.200.9' };
+  await c.page('/admin/login.php');
+  const r = await c.req('/admin/login.php', { method: 'POST', form: { _csrf: c.csrf, email: 'olly@example.test', password: 'agentpass123' } });
+  assert.match(r.text, /Too many failed attempts/);
+  sql(E.cfg, "DELETE FROM login_attempts");
+});
+
+test('dashboard pages send a strict Content-Security-Policy with a nonce for the boot script', async () => {
+  const r = await admin.req('/admin/inbox.php');
+  const csp = r.headers.get('content-security-policy');
+  const nonce = csp.match(/'nonce-([^']+)'/)[1];
+  assert.match(csp, /script-src 'self' 'nonce-/);
+  assert.match(csp, /object-src 'none'/);
+  assert.ok(r.text.includes(`<script nonce="${nonce}">window.LC_BOOT=`));
+});
