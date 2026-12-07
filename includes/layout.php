@@ -105,6 +105,8 @@ function layout_start(string $title, string $active, array $u, string $bodyClass
         <div class="vol-row"><?= icon('volume') ?><input type="range" min="0" max="100" step="5" data-pref="volume" aria-label="Volume"><span data-vol-out>70%</span></div>
         <label class="field-row">Tone
           <select data-pref="tone"><option value="chime">Chime</option><option value="soft">Soft</option><option value="pop">Pop</option></select></label>
+        <label class="switch-row"><span><strong>Keep ringing until read</strong><small>Repeat the sound every 30 s until you open the chat (up to 10 min)</small></span>
+          <input type="checkbox" role="switch" data-pref="repeat"></label>
         <button type="button" class="btn ghost sm" data-test-sound><?= icon('volume') ?>Test sound</button>
         <hr>
         <label class="switch-row"><span><strong>Desktop alerts</strong><small data-desktop-state>When this tab is in the background</small></span>

@@ -49,6 +49,8 @@ The dashboard works as a phone app. It always loads the live site, so every chan
 
 Every new visitor message then rings the phone and shows on the lock screen like a text message, with a red unread count on the icon. Tapping it opens that chat. It works the same on Android and in desktop Chrome, Edge, Firefox and Safari. The notification sound is the phone's standard one, and Silent mode or Focus mutes it like any other app.
 
+**On a computer**, turn notifications on too (bell menu → **Turn on**). Browsers mute a web page's own sounds after every page load until you click it, and no website can change that. System notifications are not affected: Windows/macOS shows the pop-up and plays the sound on any page, with the tab in the background, or with the tab closed while the browser is running. The pop-up stays on screen until you click or close it. In the open dashboard, **Keep ringing until read** (bell menu, on by default) repeats the alert every 30 s until you open the chat, for up to 10 minutes.
+
 Each team member turns it on on each of their own devices. Nobody is notified for a chat they have open on screen, and **Only my chats** (bell menu) limits alerts to chats assigned to you or unassigned. Logging out on a device stops its notifications. The server needs PHP's `openssl` and `curl` extensions (on by default at Hostinger). Its push keys are created automatically on first use.
 
 ## Upgrading an existing install

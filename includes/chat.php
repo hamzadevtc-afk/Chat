@@ -43,7 +43,7 @@ function audit(?array $u, string $action, string $target, ?string $detail = null
 
 function pref_defaults(): array
 {
-    return ['sound' => true, 'volume' => 70, 'tone' => 'chime', 'desktop' => true, 'only_mine' => false];
+    return ['sound' => true, 'volume' => 70, 'tone' => 'chime', 'desktop' => true, 'only_mine' => false, 'repeat' => true];
 }
 
 function user_prefs(array $u): array
@@ -60,6 +60,7 @@ function sanitize_prefs(array $in, array $base): array
     if (array_key_exists('sound', $in)) $out['sound'] = $bool($in['sound']);
     if (array_key_exists('desktop', $in)) $out['desktop'] = $bool($in['desktop']);
     if (array_key_exists('only_mine', $in)) $out['only_mine'] = $bool($in['only_mine']);
+    if (array_key_exists('repeat', $in)) $out['repeat'] = $bool($in['repeat']);
     if (array_key_exists('volume', $in) && is_numeric($in['volume'])) $out['volume'] = max(0, min(100, (int)$in['volume']));
     if (array_key_exists('tone', $in) && in_array($in['tone'], ['chime', 'soft', 'pop'], true)) $out['tone'] = $in['tone'];
     return $out;

@@ -22,6 +22,9 @@ self.addEventListener('push', function (e) {
     icon: 'assets/icons/icon-192.png',
     badge: 'assets/icons/badge-96.png',
     data: { url: d.url || 'index.php', conversation_id: d.conversation_id || 0 },
+    requireInteraction: true, // computers: stays on screen until clicked or closed, not just a few seconds
+    silent: false,
+    vibrate: [200, 100, 200, 100, 200],
     timestamp: Date.now()
   });
   e.waitUntil(Promise.all([shown, setBadge(d.badge)]));

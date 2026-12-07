@@ -147,12 +147,13 @@ test('heartbeat alerts: baseline, then exactly the new visitor message', async (
 });
 
 test('notification preferences are validated and stored per user', async () => {
-  const r = await sam.api('set_prefs', { sound: 0, volume: 150, tone: 'siren', desktop: 1, only_mine: 1 }, 'POST');
-  assert.deepEqual(r.json.prefs, { sound: false, volume: 100, tone: 'chime', desktop: true, only_mine: true });
+  const r = await sam.api('set_prefs', { sound: 0, volume: 150, tone: 'siren', desktop: 1, only_mine: 1, repeat: 0 }, 'POST');
+  assert.deepEqual(r.json.prefs, { sound: false, volume: 100, tone: 'chime', desktop: true, only_mine: true, repeat: false });
+  assert.equal((await kim.api('heartbeat', {}, 'POST')).json.prefs.repeat, true, '"keep ringing until read" is on by default');
   const hb = await sam.api('heartbeat', {}, 'POST');
   assert.equal(hb.json.prefs.volume, 100);
   assert.equal((await kim.api('heartbeat', {}, 'POST')).json.prefs.volume, 70, 'other users keep defaults');
-  await sam.api('set_prefs', { sound: 1, volume: 70, only_mine: 0 }, 'POST');
+  await sam.api('set_prefs', { sound: 1, volume: 70, only_mine: 0, repeat: 1 }, 'POST');
 });
 
 /* ---------------- presence, activity log, typing, read receipts ---------------- */

@@ -8,7 +8,7 @@
   var BASE_TITLE = document.body.dataset.title || document.title;
   var BOOT = window.LC_BOOT || {};
   var ME = BOOT.user || { id: 0, name: '' };
-  var PREFS = BOOT.prefs || { sound: true, volume: 70, tone: 'chime', desktop: true, only_mine: false };
+  var PREFS = BOOT.prefs || { sound: true, volume: 70, tone: 'chime', desktop: true, only_mine: false, repeat: true };
   var COARSE = window.matchMedia && matchMedia('(pointer: coarse)').matches;
 
   function store(k, v) {
@@ -223,7 +223,8 @@
   /*  Sound (synthesised with WebAudio — no file to download or 404)     */
   /* ================================================================== */
   var Sound = (function () {
-    var ctx = null, unlockBar = $('[data-sound-unlock]');
+    var ctx = null, missed = false, unlockBar = $('[data-sound-unlock]');
+    var OK_KEY = 'lc_sound_ok_' + ME.id; // this browser has enabled sound before
     var TONES = {
       chime: [[660, 0, .3, 'sine'], [880, .09, .3, 'sine'], [1320, .18, .35, 'sine']],
       soft:  [[523.25, 0, .5, 'triangle'], [783.99, .14, .6, 'triangle']],
@@ -250,12 +251,12 @@
       var c = context();
       if (!c || volume <= 0) return;
       if (c.state === 'running') return render(tone, volume);
+      function blocked() { missed = true; if (unlockBar) unlockBar.hidden = false; }
       c.resume().then(function () {
-        if (c.state === 'running') render(tone, volume); else if (unlockBar) unlockBar.hidden = false;
-      }, function () { if (unlockBar) unlockBar.hidden = false; });
-      setTimeout(function () { if (c.state !== 'running' && unlockBar) unlockBar.hidden = false; }, 300);
+        if (c.state === 'running') { store(OK_KEY, 1); render(tone, volume); } else blocked();
+      }, blocked);
+      setTimeout(function () { if (c.state !== 'running') blocked(); }, 300);
     }
-    var OK_KEY = 'lc_sound_ok_' + ME.id; // this browser has enabled sound before
     function hideBar() { if (unlockBar) unlockBar.hidden = true; }
     function unlock() {
       var c = context();
@@ -283,7 +284,9 @@
     }
     var ub = $('[data-unlock-sound]');
     if (ub) ub.onclick = function () { unlock(); play(PREFS.tone, PREFS.volume); };
-    return { play: play, unlock: unlock };
+    /** System notifications are on: they ring by themselves, so drop the up-front request. */
+    function systemRings() { var c = context(); if (unlockBar && !(c && c.state !== 'running' && missed)) unlockBar.hidden = true; }
+    return { play: play, unlock: unlock, systemRings: systemRings };
   })();
 
   /* ================================================================== */
@@ -313,7 +316,7 @@
       return Promise.resolve().then(fn);
     }
     var channels = {
-      sound: function (list) { if (PREFS.sound) Sound.play(PREFS.tone, PREFS.volume); },
+      sound: function (list) { if (PREFS.sound) Sound.play(PREFS.tone, PREFS.volume); Ringer.started(); },
       desktop: function (list) {
         if (!PREFS.desktop || !('Notification' in window) || Notification.permission !== 'granted') return;
         if (Push.isOn()) return; // this device already gets a push notification from the server for it
@@ -365,6 +368,24 @@
       if (document.hidden && Date.now() - vis < 6000) Tick.set(claim, 3000); else claim();
     }
     return { handle: handle, since: function () { var m = mark(); return m === null ? '' : m; } };
+  })();
+
+  /* Keep ringing until read: one tab (whichever holds the lock) repeats the alert sound every
+     30 s while there are unread chats, for up to 10 minutes after the last new visitor message.
+     Stops as soon as the chats are read. */
+  var Ringer = (function () {
+    var KEY = 'lc_ring_since_' + ME.id, EVERY = 30000, FOR = 10 * 60000, last = 0;
+    var leader = !(navigator.locks && navigator.locks.request); // no Web Locks: each tab decides alone
+    if (!leader) navigator.locks.request('lc-ring-' + ME.id, function () { leader = true; return new Promise(function () {}); });
+    function started() { store(KEY, Date.now()); last = Date.now(); }
+    function check(unread) {
+      if (!unread) { store(KEY, null); return; }
+      var since = +store(KEY) || 0, now = Date.now();
+      if (!leader || !since || !PREFS.repeat || !PREFS.sound || now - since > FOR || now - since < EVERY || now - last < EVERY) return;
+      last = now;
+      Sound.play(PREFS.tone, PREFS.volume);
+    }
+    return { started: started, check: check };
   })();
 
   function openConversation(id) {
@@ -548,7 +569,7 @@
         if (p !== 'granted') { var e = new Error('permission'); e.perm = p; throw e; }
         return limit(ready(), 20000).then(subscribe);
       }).then(function () {
-        state = 'on'; store(LATER, null);
+        state = 'on'; store(LATER, null); Sound.systemRings();
         toast('Notifications are on for this device.', 'success');
         renderPrefs();
       }, function (e) {
@@ -597,7 +618,7 @@
         if (Notification.permission !== 'granted') { state = 'off'; return; }
         // Permission given earlier: (re)register this device with the server on every open,
         // so it follows whoever is logged in and survives key or browser changes.
-        return (s && sameKey(s) ? save(s) : subscribe()).then(function () { state = 'on'; }, function () { state = 'off'; });
+        return (s && sameKey(s) ? save(s) : subscribe()).then(function () { state = 'on'; Sound.systemRings(); }, function () { state = 'off'; });
       }).catch(function (e) {
         state = e && e.message === 'push_unavailable' ? 'error' : 'off';
       }).then(render);
@@ -662,6 +683,7 @@
         renderAway(j.is_away);
         if (j.prefs && (!notifPop || notifPop.hidden) && !prefTimer && !prefSaving) { PREFS = j.prefs; renderPrefs(); }
         Notifier.handle(j);
+        Ringer.check(j.unread_chats);
         Inbox.onHeartbeat(j, last);
         last = j;
       }).catch(function (e) {
