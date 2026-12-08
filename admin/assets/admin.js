@@ -732,7 +732,7 @@
     awayBtn.classList.toggle('is-online', !away);
     awayBtn.setAttribute('aria-pressed', away ? 'true' : 'false');
     $('.label', awayBtn).textContent = away ? 'Away' : 'Online';
-    awayBtn.title = away ? 'You are away — visitors see the away message' : 'You are online — click to go away';
+    awayBtn.title = (away ? 'You are away for your team' : 'You are online for your team — click to go away') + '. What visitors see is set per project under Availability.';
   }
   if (awayBtn) awayBtn.onclick = function () {
     var away = !awayBtn.classList.contains('is-away');
@@ -937,6 +937,49 @@
         .catch(function () { file.value = ''; msg.textContent = 'Upload failed. Check your connection and try again.'; });
     });
   });
+  // Working hours editor (project page) -> hidden field "mon 09:00-17:00,tue ...".
+  $$('[data-hours-for]').forEach(function (grid) {
+    var out = document.getElementById(grid.dataset.hoursFor);
+    function sync() {
+      var parts = [];
+      $$('.hours-row', grid).forEach(function (r) {
+        var on = $('[data-h="on"]', r).checked, f = $('[data-h="from"]', r), t = $('[data-h="to"]', r);
+        r.classList.toggle('off', !on); f.disabled = t.disabled = !on;
+        if (on && f.value && t.value && f.value !== t.value) parts.push(r.dataset.day + ' ' + f.value + '-' + (t.value === '23:59' ? '24:00' : t.value));
+      });
+      out.value = parts.join(',');
+    }
+    grid.addEventListener('input', sync);
+    grid.addEventListener('change', sync);
+    var cp = $('[data-hours-copy]', grid);
+    if (cp) cp.onclick = function () {
+      var rows = $$('.hours-row', grid), m = rows[0];
+      rows.slice(1, 5).forEach(function (r) {
+        $('[data-h="on"]', r).checked = $('[data-h="on"]', m).checked;
+        $('[data-h="from"]', r).value = $('[data-h="from"]', m).value;
+        $('[data-h="to"]', r).value = $('[data-h="to"]', m).value;
+      });
+      sync();
+      toast('Monday’s hours copied to Tuesday – Friday');
+    };
+  });
+  $$('[data-tz-mine]').forEach(function (b) {
+    var tz = ''; try { tz = Intl.DateTimeFormat().resolvedOptions().timeZone || ''; } catch (e) {}
+    var sel = document.getElementById(b.dataset.tzMine);
+    if (!tz || !sel || !$$('option', sel).some(function (o) { return o.value === tz; })) { b.hidden = true; return; }
+    b.textContent = 'Use my time zone (' + tz + ')';
+    b.onclick = function () { sel.value = tz; sel.dispatchEvent(new Event('change', { bubbles: true })); };
+  });
+  // Availability: show the working-hours fields only when they apply.
+  var availSel = document.getElementById('f_availability');
+  if (availSel) {
+    var showHours = function () {
+      ['f_hours', 'f_hours_tz'].forEach(function (id) {
+        var f = document.getElementById(id); if (f) f.closest('.field').hidden = availSel.value !== 'hours';
+      });
+    };
+    availSel.addEventListener('change', showHours); showHours();
+  }
   $$('[data-app-var]').forEach(function (i) {
     i.addEventListener('input', function () { if (/^#[0-9a-f]{6}$/i.test(i.value)) document.documentElement.style.setProperty(i.dataset.appVar, i.value); });
   });

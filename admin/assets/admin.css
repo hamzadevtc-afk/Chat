@@ -513,3 +513,16 @@ input[role=switch]:checked::after { transform: translateX(16px); }
 .choice-text small { font-size: 12px; }
 .choice-dot { width: 9px; height: 9px; border-radius: 50%; flex: none; background: #C4BED3; }
 .choice-dot.on { background: var(--success); box-shadow: 0 0 0 3px color-mix(in srgb, var(--success) 22%, #fff); }
+
+/* ---------- Project page: availability ---------- */
+.hours-grid { display: flex; flex-direction: column; gap: 6px; }
+.hours-row { display: grid; grid-template-columns: 130px 1fr auto 1fr; align-items: center; gap: 8px; }
+.hours-row input[type=time] { min-width: 0; }
+.hours-row .hours-closed { display: none; grid-column: 2 / -1; }
+.hours-row.off input[type=time], .hours-row.off > span[aria-hidden] { display: none; }
+.hours-row.off .hours-closed { display: block; }
+.hours-tools { margin-top: 4px; }
+.avail-now { display: flex; align-items: center; gap: 10px; padding: 10px 12px; border-radius: 10px; background: var(--soft); font-size: 13.5px; }
+.avail-now i { width: 10px; height: 10px; border-radius: 50%; flex: none; background: var(--warning); box-shadow: 0 0 0 3px color-mix(in srgb, var(--warning) 22%, #fff); }
+.avail-now.on i { background: var(--success); box-shadow: 0 0 0 3px color-mix(in srgb, var(--success) 22%, #fff); }
+@media (max-width: 480px) { .hours-row { grid-template-columns: 1fr 1fr auto 1fr; } .hours-row .check { grid-column: 1 / -1; } }

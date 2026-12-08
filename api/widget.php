@@ -78,7 +78,7 @@ try {
     switch ($action) {
         case 'config':
             json_ok([
-                'config'    => public_widget_config($project, project_online($pid)),
+                'config'    => public_widget_config($project, project_online($pid, $settings)),
                 'pass'      => make_pass($pid),     // proves this chat box was loaded, and when
                 'turnstile' => turnstile_site_key(), // '' = Cloudflare check not set up
             ]);
@@ -101,7 +101,7 @@ try {
                 }
             }
             json_ok([
-                'online'        => project_online($pid),
+                'online'        => project_online($pid, $settings),
                 'status'        => $conv['status'],
                 'visitor'       => ['name' => $conv['visitor_name'], 'email' => $conv['visitor_email']],
                 'messages'      => $msgs,
@@ -227,7 +227,7 @@ function action_send(array $project, array $settings): never
     $referrer = clean_url($in['referrer'] ?? '', 1000) ?: null;
     $ip = client_ip();
     $ua = mb_substr((string)($_SERVER['HTTP_USER_AGENT'] ?? ''), 0, 255) ?: null;
-    $online = project_online($pid);
+    $online = project_online($pid, $settings);
     $clientId = (string)($in['client_id'] ?? '');
     if ($clientId !== '' && !preg_match('/^[A-Za-z0-9_-]{8,40}$/', $clientId)) {
         json_err('invalid_client_id', 422);

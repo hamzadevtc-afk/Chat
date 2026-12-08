@@ -1226,3 +1226,43 @@ test('inbox page has the select bar and, for admins, Empty Trash', async () => {
   assert.match(s.text, /data-bulk="export"/);
   assert.doesNotMatch(s.text, /data-empty-trash|data-bulk="trash"/);
 });
+
+/* ---------------- Availability: always / working hours / dashboard open ---------------- */
+test('availability is set in the admin portal only: always, working hours (overnight, time zones), or always away', async () => {
+  const setTheme = (patch) => sql(E.cfg, `UPDATE projects SET theme_json = JSON_SET(COALESCE(theme_json,'{}'), ${Object.entries(patch).map(([k, v]) => `'$.${k}', '${v}'`).join(', ')}) WHERE id = ${E.pj.Alpha}`);
+  const online = async () => (await new Visitor(base, E.keys.Alpha, ORIGIN, '10.16.0.1').call('config')).json.config.online;
+  sql(E.cfg, "UPDATE users SET last_seen_at = UTC_TIMESTAMP() - INTERVAL 1 HOUR"); // nobody has the dashboard open
+
+  assert.equal(await online(), true, 'default: always online, with nobody in the dashboard');
+  setTheme({ availability: 'hours', hours: 'mon 00:00-24:00,tue 00:00-24:00,wed 00:00-24:00,thu 00:00-24:00,fri 00:00-24:00,sat 00:00-24:00,sun 00:00-24:00', hours_tz: 'Asia/Karachi' });
+  assert.equal(await online(), true, 'inside working hours');
+  setTheme({ hours: '' });
+  assert.equal(await online(), false, 'outside working hours');
+  sql(E.cfg, `UPDATE users SET last_seen_at = UTC_TIMESTAMP(), is_away = 0`);
+  assert.equal(await online(), false, 'someone opening the dashboard changes nothing');
+  setTheme({ availability: 'away' });
+  assert.equal(await online(), false, 'always away');
+  setTheme({ availability: 'always' });
+  sql(E.cfg, `UPDATE users SET is_away = 1`);
+  assert.equal(await online(), true, 'everyone set to Away in the dashboard: still online');
+  sql(E.cfg, `UPDATE users SET is_away = 0`);
+
+  // The clock itself: overnight shifts, time zones, closed days.
+  const php = (hours, tz, at) => execFileSync('php', ['-r', `require '${ROOT}/includes/bootstrap.php'; echo within_hours(['hours' => '${hours}', 'hours_tz' => '${tz}'], new DateTimeImmutable('${at}')) ? 'in' : 'out';`], { env: { ...process.env, LC_CONFIG: E.cfg } }).toString();
+  assert.equal(php('mon 09:00-17:00', 'UTC', '2026-12-07 10:00 UTC'), 'in');     // a Monday
+  assert.equal(php('mon 09:00-17:00', 'UTC', '2026-12-07 17:00 UTC'), 'out');    // end is exclusive
+  assert.equal(php('mon 09:00-17:00', 'UTC', '2026-12-08 10:00 UTC'), 'out');    // Tuesday closed
+  assert.equal(php('mon 09:00-17:00', 'Asia/Karachi', '2026-12-07 05:00 UTC'), 'in'); // 10:00 in Karachi
+  assert.equal(php('fri 22:00-06:00', 'UTC', '2026-12-11 23:00 UTC'), 'in');    // Friday night
+  assert.equal(php('fri 22:00-06:00', 'UTC', '2026-12-12 05:59 UTC'), 'in');    // Saturday early morning
+  assert.equal(php('fri 22:00-06:00', 'UTC', '2026-12-12 06:00 UTC'), 'out');
+  assert.equal(php('mon 00:00-24:00', 'UTC', '2026-12-07 23:59 UTC'), 'in');
+});
+
+test('project page shows the Availability options and the working-hours editor', async () => {
+  const r = await admin.page(`/admin/project.php?id=${E.pj.Alpha}`);
+  assert.match(r.text, /Always online \(24\/7\)/);
+  assert.match(r.text, /data-hours-for="f_hours"/);
+  assert.match(r.text, /name="w\[hours_tz\]"/);
+  assert.match(r.text, /Right now visitors see/);
+});

@@ -333,6 +333,15 @@ function widget_fields(): array
         'auto_open'          => ['group' => 'Greeting', 'label' => 'Open the chat automatically', 'default' => 'off', 'help' => 'Opens the chat window by itself after the delay below. Follows "How often", never for visitors who already have a chat or who closed the greeting.'] + $sel(['off' => 'No (only the greeting popup)', 'desktop' => 'Yes, on desktop and tablet', 'all' => 'Yes, everywhere (full screen on phones)']),
         'auto_open_delay'    => ['group' => 'Greeting', 'label' => 'Auto-open after (seconds)', 'type' => 'int', 'min' => 0, 'max' => 300, 'default' => 12],
 
+        // ---- Availability: what the chat box shows (online / away)
+        'availability'     => ['group' => 'Availability', 'label' => 'Show the chat as online', 'default' => 'always', 'help' => 'Visitors see "We\'re online" or "We\'re away". It does not depend on anyone having the dashboard open, and messages always reach you (phone notifications included) either way.'] + $sel([
+            'always' => 'Always online (24/7)',
+            'hours'  => 'Online during working hours, away outside them',
+            'away'   => 'Always away',
+        ]),
+        'hours'            => ['group' => 'Availability', 'label' => 'Working hours', 'type' => 'hours', 'default' => 'mon 09:00-17:00,tue 09:00-17:00,wed 09:00-17:00,thu 09:00-17:00,fri 09:00-17:00', 'help' => 'Untick a day to be away all day. An end time earlier than the start runs past midnight (e.g. 22:00 – 06:00).'],
+        'hours_tz'         => ['group' => 'Availability', 'label' => 'Time zone of these hours', 'type' => 'tz', 'default' => 'UTC'],
+
         // ---- Behaviour
         'ask_details'      => ['group' => 'Behaviour', 'label' => 'Ask visitor details', 'default' => 'optional', 'col' => true] + $sel(['off' => 'Off', 'optional' => 'Optional (after first message)', 'required' => 'Required (before first message)']),
         'sound'            => ['group' => 'Behaviour', 'label' => 'Play a sound for agent replies', 'default' => 'on'] + $sel(['on' => 'On', 'off' => 'Off']),
@@ -365,6 +374,11 @@ function widget_field_value(array $f, $raw)
         case 'image':
             $raw = trim($raw);
             return ($raw === '' || (preg_match('~^https?://~i', $raw) && filter_var($raw, FILTER_VALIDATE_URL))) ? mb_substr($raw, 0, 500) : '';
+        case 'hours':
+            return hours_normalise($raw);
+        case 'tz':
+            $raw = trim($raw);
+            return in_array($raw, timezone_identifiers_list(), true) ? $raw : 'UTC';
         case 'font':
             $raw = trim(preg_replace('/[^A-Za-z0-9 ,\'"\-_]/', '', $raw) ?? '');
             return $raw === '' ? 'system' : mb_substr($raw, 0, 120);
@@ -429,16 +443,76 @@ function public_widget_config(array $project, bool $online): array
     return $s;
 }
 
-/** Is at least one admin, or an agent assigned to the project, active and not away? */
-function project_online(int $projectId): bool
+const HOURS_DAYS = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'];
+
+/** Working hours as day => [from, to] ("HH:MM"); days missing are closed. */
+function hours_parse(string $s): array
 {
-    $sql = "SELECT 1 FROM users u
-            WHERE u.is_away = 0
-              AND u.last_seen_at >= (UTC_TIMESTAMP() - INTERVAL 120 SECOND)
-              AND (u.role = 'admin' OR EXISTS (
-                    SELECT 1 FROM project_users pu WHERE pu.project_id = ? AND pu.user_id = u.id))
-            LIMIT 1";
-    return (bool)q($sql, [$projectId])->fetchColumn();
+    $out = [];
+    foreach (explode(',', $s) as $part) {
+        if (preg_match('/^(mon|tue|wed|thu|fri|sat|sun) ([01]\d|2[0-3]):([0-5]\d)-([01]\d|2[0-3]|24):([0-5]\d)$/', trim($part), $m)) {
+            $to = $m[4] . ':' . $m[5];
+            $out[$m[1]] = [$m[2] . ':' . $m[3], $to === '24:00' || (int)$m[4] < 24 ? $to : '24:00'];
+        }
+    }
+    return $out;
+}
+
+function hours_normalise(string $s): string
+{
+    $h = hours_parse($s);
+    $parts = [];
+    foreach (HOURS_DAYS as $d) {
+        if (isset($h[$d]) && $h[$d][0] !== $h[$d][1]) {
+            $parts[] = $d . ' ' . $h[$d][0] . '-' . $h[$d][1];
+        }
+    }
+    return implode(',', $parts);
+}
+
+/** Is it working time now for these settings? An end before the start runs past midnight. */
+function within_hours(array $settings, ?DateTimeImmutable $now = null): bool
+{
+    try {
+        $tz = new DateTimeZone($settings['hours_tz'] ?: 'UTC');
+    } catch (Throwable $e) {
+        $tz = new DateTimeZone('UTC');
+    }
+    $now = ($now ?? new DateTimeImmutable('now'))->setTimezone($tz);
+    $h = hours_parse((string)$settings['hours']);
+    $t = $now->format('H:i');
+    $today = strtolower($now->format('D'));
+    $yesterday = strtolower($now->modify('-1 day')->format('D'));
+    if (isset($h[$today])) {
+        [$from, $to] = $h[$today];
+        if ($from < $to ? ($t >= $from && $t < $to) : $t >= $from) {
+            return true;
+        }
+    }
+    if (isset($h[$yesterday])) {
+        [$from, $to] = $h[$yesterday];
+        if ($from > $to && $t < $to) { // last night's shift still running
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
+ * Online for visitors? Set only in the project's Availability settings (admin portal):
+ * always, during working hours, or always away. Nobody needs to have the dashboard open.
+ */
+function project_online(int $projectId, ?array $settings = null): bool
+{
+    if ($settings === null) {
+        $p = q('SELECT * FROM projects WHERE id = ?', [$projectId])->fetch();
+        $settings = $p ? project_widget_settings($p) : ['availability' => 'always'];
+    }
+    return match ($settings['availability'] ?? 'always') {
+        'hours' => within_hours($settings),
+        'away'  => false,
+        default => true,
+    };
 }
 
 /** Name shown to the visitor for an agent message, per project setting. */

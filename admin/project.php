@@ -140,6 +140,35 @@ function render_field(string $k, array $f, $val): void
         case 'url':
             echo '<input type="url" id="' . $idAttr . '" name="' . $name . '" value="' . e($val) . '" placeholder="https://…" data-w="' . $k . '">';
             break;
+        case 'hours':
+            $h = hours_parse((string)$val);
+            $names = ['mon' => 'Monday', 'tue' => 'Tuesday', 'wed' => 'Wednesday', 'thu' => 'Thursday', 'fri' => 'Friday', 'sat' => 'Saturday', 'sun' => 'Sunday'];
+            echo '<input type="hidden" id="' . $idAttr . '" name="' . $name . '" value="' . e($val) . '" data-w="' . $k . '">'
+                . '<div class="hours-grid" data-hours-for="' . $idAttr . '" role="group" aria-label="Working hours">';
+            foreach ($names as $d => $label) {
+                $on = isset($h[$d]);
+                [$from, $to] = $h[$d] ?? ['09:00', '17:00'];
+                echo '<div class="hours-row' . ($on ? '' : ' off') . '" data-day="' . $d . '">'
+                    . '<label class="check"><input type="checkbox"' . ($on ? ' checked' : '') . ' data-h="on"><span>' . $label . '</span></label>'
+                    . '<input type="time" value="' . e($from) . '" data-h="from" aria-label="' . $label . ' from"' . ($on ? '' : ' disabled') . '>'
+                    . '<span class="muted" aria-hidden="true">–</span>'
+                    . '<input type="time" value="' . e($to === '24:00' ? '23:59' : $to) . '" data-h="to" aria-label="' . $label . ' until"' . ($on ? '' : ' disabled') . '>'
+                    . '<span class="hours-closed muted small">Away all day</span></div>';
+            }
+            echo '<div class="hours-tools"><button type="button" class="btn ghost sm" data-hours-copy>Copy Monday to all weekdays</button></div></div>';
+            break;
+        case 'tz':
+            echo '<div class="color-row"><select id="' . $idAttr . '" name="' . $name . '" data-w="' . $k . '">';
+            foreach (timezone_identifiers_list() as $z) {
+                echo '<option' . ($z === $val ? ' selected' : '') . '>' . e($z) . '</option>';
+            }
+            echo '</select><button type="button" class="btn ghost sm" data-tz-mine="' . $idAttr . '">Use my time zone</button></div>';
+            try {
+                $now = new DateTimeImmutable('now', new DateTimeZone((string)$val ?: 'UTC'));
+                echo '<small class="help">Time there now: ' . e($now->format('l H:i')) . '</small>';
+            } catch (Throwable $e) {
+            }
+            break;
         case 'image':
             echo '<div class="image-field" data-image-field>'
                 . '<span class="image-thumb" aria-hidden="true">' . ($val ? '<img src="' . e($val) . '" alt="">' : '') . '</span>'
@@ -194,6 +223,10 @@ function render_field(string $k, array $f, $val): void
       <section class="card collapsible <?= $g === 'Advanced' ? 'collapsed' : '' ?>">
         <h2 data-collapse><?= e($g) ?><span class="chev">▾</span></h2>
         <div class="grid-fields <?= $g === 'Colours' || $g === 'Layout' ? 'cols-2' : '' ?>">
+          <?php if ($g === 'Availability' && !$isNew): $isOn = project_online($id, $settings); ?>
+            <div class="avail-now full <?= $isOn ? 'on' : 'off' ?>" role="status"><i aria-hidden="true"></i>
+              <span>Right now visitors see <strong><?= $isOn ? e($settings['online_title'] ?? 'Online') : e($settings['away_title'] ?? 'Away') ?></strong> (as last saved).</span></div>
+          <?php endif; ?>
           <?php if ($g === 'Colours'): ?>
             <div class="presets full"><span class="muted small">Quick presets:</span>
               <button type="button" class="preset" data-preset="purple" style="--a:#6A36AE;--b:#B44FD1"></button>

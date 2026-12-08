@@ -70,6 +70,16 @@ Privacy: chatting visitors' IP addresses are sent to ipapi.is (turn it off in Se
 - Behind Cloudflare, the visitor IP header is trusted only on requests that really come from Cloudflare.
 - Light on shared hosting: the dashboard polls every 3.5 s (8 s in a background tab; phones get push), the chat box every 3 s when open, 12 s when closed and 30 s in a background tab; heartbeats skip unchanged writes, clean-ups run on one request in ten, a visitor typing several lines rings once per 10 s, responses are compressed and the dashboard's script and styles are cached by browsers.
 
+## Online / away (Availability)
+
+Each project has an **Availability** section on its settings page. It alone decides what visitors see; nobody needs to have the dashboard open:
+
+- **Always online (24/7)** (default)
+- **Online during working hours, away outside them**: tick the days, set the times and the time zone. An end time earlier than the start runs past midnight (e.g. 22:00 – 06:00).
+- **Always away**
+
+Messages and phone notifications work the same in every mode. The Online/Away button at the top of the dashboard is only your status for your team (shown in the Hand over list).
+
 ## Chat ownership, selecting chats, export
 
 - **The first person to open a new chat owns it.** Opening an unassigned open chat in the dashboard makes it yours at once (two people opening it at the same moment: exactly one wins). Only the owner replies; the owner (or an admin) uses **Hand over** to pass it to a colleague, who must accept; until then the owner keeps it. Others can **Request this chat**; admins can **Take over**.
