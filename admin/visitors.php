@@ -42,7 +42,6 @@ layout_start('Live visitors', 'visitors', $u, 'page-visitors');
     <li><i class="lv-c invited"></i>Invited</li>
     <li><i class="lv-c browsing"></i>Browsing</li>
     <li><i class="lv-c idle"></i>Tab in background</li>
-    <li><i class="lv-c left"></i>Left</li>
   </ul>
 
   <div class="live-body">

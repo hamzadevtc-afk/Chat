@@ -2264,7 +2264,7 @@
       api('live_visitors', { project_id: L.project }).then(function (j) {
         L.busy = false; L.loaded = true;
         L.skew = new Date(j.now) - Date.now();
-        L.list = j.visitors; L.byId = {};
+        L.list = j.visitors.filter(function (v) { return v.status !== 'left'; }); L.byId = {};
         L.list.forEach(function (v) { L.byId[v.id] = v; });
         render();
         next();
@@ -2274,14 +2274,13 @@
     document.addEventListener('visibilitychange', function () { if (!document.hidden) load(); });
 
     function render() {
+      // Only people on the website right now (the server deletes everyone who has left).
       var here = L.list.filter(function (v) { return v.status !== 'left'; });
       var n = function (s) { return here.filter(function (v) { return v.status === s; }).length; };
-      var gone = L.list.length - here.length;
       sum.textContent = !L.loaded ? 'Looking for visitors…' : here.length
         ? here.length + (here.length === 1 ? ' person' : ' people') + ' on your website' + (L.project ? '' : 's') + ' now'
           + (n('chatting') ? ' · ' + n('chatting') + ' chatting' : '') + (n('invited') ? ' · ' + n('invited') + ' invited' : '')
-          + (gone ? ' · ' + gone + ' left in the last 10 min' : '')
-        : 'Nobody on your website' + (L.project ? '' : 's') + ' right now' + (gone ? ' · ' + gone + ' left in the last 10 min' : '');
+        : 'Nobody on your website' + (L.project ? '' : 's') + ' right now';
       empty.hidden = !L.loaded || L.list.length > 0;
       radarWrap.hidden = L.view !== 'radar' || (L.loaded && !L.list.length);
       listWrap.hidden = L.view !== 'list' || !L.list.length;

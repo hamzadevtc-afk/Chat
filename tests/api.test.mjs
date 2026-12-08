@@ -1417,14 +1417,28 @@ test('live visitors: every browser checks in, the team sees them, invites become
     // Can't invite someone already chatting.
     assert.equal((await sam.api('invite_visitor', { visitor_id: me.id, body: 'hi' }, 'POST')).json.error, 'already_chatting');
 
-    // Leaving: shown as left; can't be invited.
+    // Leaving: no longer listed, can't be invited, and the row is deleted (nothing is kept about people who left).
     const w = new Visitor(base, E.keys.Alpha, ORIGIN, '10.18.0.2');
     const vid2 = 'ffffffffffffffffffff0001';
     await w.call('ping', { vid: vid2, page: 'https://www.example.test/', title: 'Home' });
+    const goneId = (await sam.api('live_visitors', { project_id: E.pj.Alpha })).json.visitors.find(x => x.page_title === 'Home').id;
     await w.call('ping', { vid: vid2, left: '1' });
-    const gone = (await sam.api('live_visitors', { project_id: E.pj.Alpha })).json.visitors.find(x => x.page_title === 'Home');
-    assert.equal(gone.status, 'left');
-    assert.equal((await sam.api('invite_visitor', { visitor_id: gone.id, body: 'hi' }, 'POST')).json.error, 'visitor_left');
+    let list2 = (await sam.api('live_visitors', { project_id: E.pj.Alpha })).json.visitors;
+    assert.equal(list2.some(x => x.id === goneId), false);
+    assert.equal((await sam.api('invite_visitor', { visitor_id: goneId, body: 'hi' }, 'POST')).json.error, 'visitor_left');
+    // Moving to another page of the website (closed page, then a check-in from the next one) keeps the visit.
+    await w.call('ping', { vid: vid2, page: 'https://www.example.test/about', title: 'About' });
+    list2 = (await sam.api('live_visitors', { project_id: E.pj.Alpha })).json.visitors;
+    assert.equal(list2.find(x => x.id === goneId)?.page_title, 'About');
+    // A closed page over a minute old, or no check-in for 2.5 minutes: deleted when the page next loads.
+    await w.call('ping', { vid: vid2, left: '1' });
+    sql(E.cfg, `UPDATE live_visitors SET left_at = UTC_TIMESTAMP() - INTERVAL 61 SECOND WHERE id = ${goneId}`);
+    const vid3 = 'ffffffffffffffffffff0002';
+    await w.call('ping', { vid: vid3, page: 'https://www.example.test/', title: 'Quiet' });
+    sql(E.cfg, `UPDATE live_visitors SET seen_at = UTC_TIMESTAMP() - INTERVAL 151 SECOND WHERE vid = '${vid3}'`);
+    list2 = (await sam.api('live_visitors', { project_id: E.pj.Alpha })).json.visitors;
+    assert.equal(list2.some(x => x.id === goneId || x.page_title === 'Quiet'), false);
+    assert.equal(one(E.cfg, `SELECT COUNT(*) AS n FROM live_visitors WHERE vid IN ('${vid2}', '${vid3}')`).n, 0);
 
     // A flood of made-up visitors from one network is capped.
     const rowsSql = Array.from({ length: 120 }, (_, i) => `(${E.pj.Alpha}, '${String(i).padStart(24, 'e')}', '10.18.9.9', UTC_TIMESTAMP(), UTC_TIMESTAMP(), UTC_TIMESTAMP())`).join(',');

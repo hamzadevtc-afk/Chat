@@ -195,6 +195,7 @@ try {
             }
             if ($housekeeping) {
                 purge_expired_trash();
+                live_purge(); // visitors who left the websites
             }
 
             $per = [];
@@ -851,6 +852,7 @@ try {
          * ---------------------------------------------------------------- */
         case 'live_visitors':
             $pid = (int)($in['project_id'] ?? 0); // one project at a time
+            live_purge(); // people who left are deleted, not kept
             $list = live_list(in_array($pid, $pids, true) ? [$pid] : []);
             json_ok(['visitors' => $list, 'now' => iso(gmdate('Y-m-d H:i:s'))]);
 

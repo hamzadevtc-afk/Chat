@@ -4,16 +4,17 @@
  *
  * The chat box checks in lightly ("ping"): on arrival, every 25 s while the tab is shown,
  * every 60 s in the background, when the chat opens or closes, and once more when the page
- * closes. One small row per browser per website; rows a day old are removed.
+ * closes. One small row per browser per website, kept only while they are on the website:
+ * it is deleted soon after they leave (see live_purge()), so the table never grows.
  *
  * An invite is a message an agent sends to someone who is browsing. It pops up in their chat
  * box; when they answer, a chat starts with the invite as its first message, owned by the
  * agent who sent it.
  */
 
-const LIVE_GONE_SECONDS = 150;       // no check-in for this long: left the website
-const LIVE_RECENT_SECONDS = 600;     // the page still lists people who left in the last 10 minutes
-const LIVE_NEW_PER_HOUR = 120;       // new browsers per network per hour (stops fake-visitor floods)
+const LIVE_GONE_SECONDS = 150;       // no check-in for this long: left the website (row deleted)
+const LIVE_LEFT_GRACE_SECONDS = 60;  // a closed page is kept this long, so moving to another page keeps the visit and its invite
+const LIVE_MAX_PER_NETWORK = 120;    // browsers on the websites at once from one network (stops fake-visitor floods)
 const INVITE_VALID_SECONDS = 3600;   // an unanswered invite expires after an hour
 
 /** Validated id the chat box keeps for this browser, or '' */
@@ -66,8 +67,8 @@ function live_ping(int $pid, array $in, array $settings): ?array
             return null;
         }
         $bucket = ip_bucket($ip);
-        $n = (int)q('SELECT COUNT(*) FROM live_visitors WHERE ip_bucket = ? AND created_at >= (UTC_TIMESTAMP() - INTERVAL 1 HOUR)', [$bucket])->fetchColumn();
-        if ($n >= LIVE_NEW_PER_HOUR) {
+        $n = (int)q('SELECT COUNT(*) FROM live_visitors WHERE ip_bucket = ?', [$bucket])->fetchColumn();
+        if ($n >= LIVE_MAX_PER_NETWORK) {
             return null;
         }
         q('INSERT IGNORE INTO live_visitors (project_id, vid, conversation_id, ip_address, ip_bucket, user_agent, page_url, page_title, info_json,
@@ -77,9 +78,6 @@ function live_ping(int $pid, array $in, array $settings): ?array
         $id = (int)db()->lastInsertId();
         if ($id) {
             after_response(fn() => live_geo($id));
-        }
-        if (random_int(1, 100) === 1) {
-            after_response(fn() => q('DELETE FROM live_visitors WHERE seen_at < (UTC_TIMESTAMP() - INTERVAL 1 DAY)'));
         }
         return null;
     }
@@ -108,7 +106,20 @@ function live_ping(int $pid, array $in, array $settings): ?array
     if ($conv) {
         $row['conversation_id'] = $conv['id'];
     }
+    if (random_int(1, 10) === 1) {
+        after_response('live_purge');
+    }
     return $left ? null : live_invite_out($row, $settings);
+}
+
+/**
+ * Deletes everyone who has left: closed the page over a minute ago, or stopped checking in.
+ * Runs on one check-in in ten (after the response) and whenever the Live visitors page loads.
+ */
+function live_purge(): int
+{
+    return q('DELETE FROM live_visitors WHERE seen_at < (UTC_TIMESTAMP() - INTERVAL ' . LIVE_GONE_SECONDS . ' SECOND)
+                 OR left_at < (UTC_TIMESTAMP() - INTERVAL ' . LIVE_LEFT_GRACE_SECONDS . ' SECOND)')->rowCount();
 }
 
 function find_live_conversation(int $pid, string $token): ?array
@@ -171,7 +182,7 @@ function live_status(array $r): string
     return (int)$r['tab_hidden'] === 1 ? 'idle' : 'browsing';
 }
 
-/** Everyone on the given websites now (and who left in the last 10 minutes), for the dashboard. */
+/** Everyone on the given websites right now, for the dashboard. People who left are not listed. */
 function live_list(array $pids): array
 {
     if (!$pids) {
@@ -185,7 +196,7 @@ function live_list(array $pids): array
                LEFT JOIN users au ON au.id = c.assigned_user_id
                LEFT JOIN users iu ON iu.id = lv.invite_by
                WHERE lv.project_id IN (' . in_placeholders($pids) . ')
-                 AND lv.seen_at >= (UTC_TIMESTAMP() - INTERVAL ' . (LIVE_GONE_SECONDS + LIVE_RECENT_SECONDS) . ' SECOND)
+                 AND lv.left_at IS NULL AND lv.seen_at >= (UTC_TIMESTAMP() - INTERVAL ' . LIVE_GONE_SECONDS . ' SECOND)
                ORDER BY lv.arrived_at ASC LIMIT 500', $pids)->fetchAll();
     $out = [];
     foreach ($rows as $r) {
