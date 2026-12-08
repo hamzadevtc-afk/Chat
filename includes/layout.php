@@ -58,6 +58,7 @@ function layout_start(string $title, string $active, array $u, string $bodyClass
         ['index.php', 'home', 'Projects', 'grid'],
         ['inbox.php', 'inbox', 'Inbox', 'inbox'],
         ['visitors.php', 'visitors', 'Live visitors', 'radar'],
+        ['leads.php', 'leads', 'Leads', 'sheet'],
     ];
     if (is_admin($u)) {
         $nav[] = ['users.php', 'users', 'Team', 'users'];

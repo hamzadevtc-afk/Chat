@@ -850,8 +850,8 @@ try {
          * Live visitors: everyone on the websites now; invite one to chat.
          * ---------------------------------------------------------------- */
         case 'live_visitors':
-            $pid = (int)($in['project_id'] ?? 0);
-            $list = live_list($pid ? array_values(array_intersect([$pid], $pids)) : $pids);
+            $pid = (int)($in['project_id'] ?? 0); // one project at a time
+            $list = live_list(in_array($pid, $pids, true) ? [$pid] : []);
             json_ok(['visitors' => $list, 'now' => iso(gmdate('Y-m-d H:i:s'))]);
 
         case 'invite_visitor':

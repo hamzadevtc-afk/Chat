@@ -2200,6 +2200,7 @@
   /* ================================================================== */
   /*  Live visitors: radar + list, details, invite to chat               */
   /* ================================================================== */
+  $$('select[data-autosubmit]').forEach(function (s) { s.addEventListener('change', function () { s.form.submit(); }); });
   var liveRoot = $('[data-live]');
   if (liveRoot) initLive(liveRoot);
 
@@ -2241,10 +2242,17 @@
       render();
     }
     $$('[data-live-view]', root).forEach(function (b) { b.onclick = function () { setView(b.dataset.liveView); }; });
+    // The project last looked at opens again next time.
+    if (root.dataset.pinned !== '1') {
+      var last = +store('lc_live_project') || 0;
+      if (last && last !== L.project && $('option[value="' + last + '"]', projSel)) { projSel.value = String(last); L.project = last; }
+    }
+    store('lc_live_project', L.project);
     projSel.onchange = function () {
       L.project = +projSel.value;
+      store('lc_live_project', L.project);
       var u = new URL(location.href);
-      if (L.project) u.searchParams.set('project', L.project); else u.searchParams.delete('project');
+      u.searchParams.set('project', L.project);
       history.replaceState(null, '', u.pathname + u.search);
       load(true);
     };

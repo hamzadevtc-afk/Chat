@@ -690,3 +690,25 @@ input[role=switch]:checked::after { transform: translateX(16px); }
 .live.has-side .lv-act .lbl { display: none; }
 .live.has-side .lv-act .btn { padding-left: 9px; padding-right: 9px; }
 .live.has-side .live-table td, .live.has-side .live-table th { padding-left: 10px; padding-right: 10px; }
+
+/* ================= Leads ================= */
+.leads-head h1 { margin: 0; }
+.leads-sub { margin: 4px 0 0; }
+.leads-filters { display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-end; margin-bottom: 16px; padding: 16px; }
+.lf { display: flex; flex-direction: column; gap: 5px; font-size: 12px; font-weight: 600; color: var(--muted); }
+.lf.grow { flex: 1; min-width: 220px; }
+.lf input, .lf select { min-height: 38px; font-weight: 400; color: var(--text); }
+.lf-btns { display: flex; gap: 8px; }
+.leads-card { padding: 16px 16px 8px; }
+.leads-count { margin: 0 0 12px; font-size: 13px; color: var(--muted); }
+.leads-count strong { color: var(--text); font-size: 15px; }
+.leads-table { font-size: 13.5px; }
+.leads-table a { color: var(--primary); text-decoration: none; }
+.leads-table a:hover { text-decoration: underline; }
+.leads-table .btn { color: var(--text); }
+.leads-page a { display: inline-block; max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
+.nowrap { white-space: nowrap; }
+.d-block { display: block; margin-top: 3px; }
+.leads-empty { padding: 50px 20px; text-align: center; color: var(--muted); }
+.leads-empty .ic { width: 36px; height: 36px; }
+.pager { display: flex; align-items: center; justify-content: center; gap: 14px; padding: 14px 0 8px; font-size: 13px; }

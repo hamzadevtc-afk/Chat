@@ -1367,19 +1367,19 @@ test('live visitors: every browser checks in, the team sees them, invites become
     assert.equal(r.json.ok, true);
 
     // The team sees them, with page, time on site, source; other teams don't.
-    let list = (await sam.api('live_visitors', {})).json.visitors;
+    let list = (await sam.api('live_visitors', { project_id: E.pj.Alpha })).json.visitors;
     let me = list.find(x => x.project_id === E.pj.Alpha && x.page_title === 'Pricing');
     assert.ok(me, 'listed');
     assert.equal(me.status, 'browsing');
     assert.equal(me.visits, 2);
     assert.equal(me.ref, 'https://www.google.com/');
     assert.ok(Date.now() - new Date(me.arrived_at) >= 120000, 'time on site from the visit start');
-    assert.equal((await olly.api('live_visitors', {})).json.visitors.some(x => x.id === me.id), false);
+    assert.equal((await olly.api('live_visitors', { project_id: E.pj.Alpha })).json.visitors.some(x => x.id === me.id), false);
     assert.equal((await olly.api('invite_visitor', { visitor_id: me.id, body: 'hi' }, 'POST')).status, 404);
 
     // Tab in the background, then invited by Sam.
     await v.call('ping', { vid, page: 'https://www.example.test/pricing', title: 'Pricing', open: '0', hidden: '1' });
-    me = (await sam.api('live_visitors', {})).json.visitors.find(x => x.id === me.id);
+    me = (await sam.api('live_visitors', { project_id: E.pj.Alpha })).json.visitors.find(x => x.id === me.id);
     assert.equal(me.status, 'idle');
     r = await sam.api('invite_visitor', { visitor_id: me.id, body: 'Hi! Can I help with pricing?' }, 'POST');
     assert.equal(r.json.ok, true);
@@ -1388,7 +1388,7 @@ test('live visitors: every browser checks in, the team sees them, invites become
     assert.equal(r.json.invite.name, 'Sam Agent');
     const invId = r.json.invite.id;
     await v.call('ping', { vid, inv: String(invId), inv_state: 'seen' });
-    me = (await sam.api('live_visitors', {})).json.visitors.find(x => x.id === me.id);
+    me = (await sam.api('live_visitors', { project_id: E.pj.Alpha })).json.visitors.find(x => x.id === me.id);
     assert.equal(me.status, 'invited');
     assert.equal(me.invite.state, 'seen');
 
@@ -1407,7 +1407,7 @@ test('live visitors: every browser checks in, the team sees them, invites become
     const d = await sam.api('messages', { conversation_id: +c.id });
     assert.deepEqual(d.json.messages.map(m => m.sender), ['agent', 'visitor']);
     assert.ok(d.json.events.some(e => e.type === 'invited'));
-    me = (await sam.api('live_visitors', {})).json.visitors.find(x => x.id === me.id);
+    me = (await sam.api('live_visitors', { project_id: E.pj.Alpha })).json.visitors.find(x => x.id === me.id);
     assert.equal(me.status, 'chatting');
     assert.equal(me.conversation_id, +c.id);
     // The same invite can't start a second chat.
@@ -1422,7 +1422,7 @@ test('live visitors: every browser checks in, the team sees them, invites become
     const vid2 = 'ffffffffffffffffffff0001';
     await w.call('ping', { vid: vid2, page: 'https://www.example.test/', title: 'Home' });
     await w.call('ping', { vid: vid2, left: '1' });
-    const gone = (await sam.api('live_visitors', {})).json.visitors.find(x => x.page_title === 'Home');
+    const gone = (await sam.api('live_visitors', { project_id: E.pj.Alpha })).json.visitors.find(x => x.page_title === 'Home');
     assert.equal(gone.status, 'left');
     assert.equal((await sam.api('invite_visitor', { visitor_id: gone.id, body: 'hi' }, 'POST')).json.error, 'visitor_left');
 
@@ -1445,4 +1445,49 @@ test('live visitors page renders for agents', async () => {
   assert.match(r.text, /data-live/);
   assert.match(r.text, /Invite to chat/);
   assert.match(r.text, /href="visitors.php"/);
+});
+
+test('live visitors: one project at a time; never another team\'s', async () => {
+  const v = new Visitor(base, E.keys.Beta, 'https://beta.test', '10.19.0.1');
+  await v.call('ping', { vid: 'b0b0b0b0b0b0b0b0b0b0b0b0', page: 'https://beta.test/', title: 'Beta home' });
+  const alpha = (await admin.api('live_visitors', { project_id: E.pj.Alpha })).json.visitors;
+  assert.equal(alpha.some(x => x.page_title === 'Beta home'), false, 'Alpha shows only Alpha');
+  assert.ok((await admin.api('live_visitors', { project_id: E.pj.Beta })).json.visitors.some(x => x.page_title === 'Beta home'));
+  assert.deepEqual((await admin.api('live_visitors', {})).json.visitors, [], 'no project chosen: nothing');
+  assert.deepEqual((await sam.api('live_visitors', { project_id: E.pj.Beta })).json.visitors, [], 'not on that team');
+  const page = await admin.page('/admin/visitors.php');
+  assert.doesNotMatch(page.text, /All my websites/);
+});
+
+test('leads sheet: per project, search, dates, CSV; other teams and trashed chats left out', async () => {
+  const v = new Visitor(base, E.keys.Alpha, ORIGIN, '10.20.0.1');
+  sql(E.cfg, `UPDATE projects SET theme_json = JSON_SET(COALESCE(theme_json,'{}'), '$.prechat', 'on', '$.prechat_phone', 'optional') WHERE id = ${E.pj.Alpha}`);
+  try {
+    const r = await v.send('', { form: '1', name: 'Leah Lead', email: 'leah@lead.example', phone: '+44 20 7946 0001', topic: 'Billing' });
+    assert.equal(r.json.ok, true, JSON.stringify(r.json));
+    assert.equal(r.json.ok, true);
+  } finally {
+    sql(E.cfg, `UPDATE projects SET theme_json = JSON_SET(COALESCE(theme_json,'{}'), '$.prechat', 'off') WHERE id = ${E.pj.Alpha}`);
+  }
+  let p = await sam.page(`/admin/leads.php?project=${E.pj.Alpha}`);
+  assert.equal(p.status, 200);
+  assert.match(p.text, /Leah Lead/);
+  assert.match(p.text, /leah@lead\.example/);
+  assert.match(p.text, /\+44 20 7946 0001/);
+  p = await sam.page(`/admin/leads.php?project=${E.pj.Alpha}&q=nobody-matches-this`);
+  assert.doesNotMatch(p.text, /Leah Lead/);
+  p = await sam.page(`/admin/leads.php?project=${E.pj.Alpha}&from=2000-01-01&to=2000-01-02`);
+  assert.doesNotMatch(p.text, /Leah Lead/);
+  const csv = await sam.req(`/admin/leads.php?project=${E.pj.Alpha}&format=csv&q=leah`);
+  assert.match(csv.headers.get('content-disposition'), /leads-Alpha-/);
+  assert.match(csv.text, /Name,Email,Phone/);
+  assert.match(csv.text, /"Leah Lead",leah@lead\.example,"'\+44 20 7946 0001",Billing/);
+  // Olly (Beta only) can't see Alpha's leads: he gets his own project instead.
+  p = await olly.page(`/admin/leads.php?project=${E.pj.Alpha}`);
+  assert.doesNotMatch(p.text, /Leah Lead/);
+  // Trashed chats are not leads.
+  sql(E.cfg, `UPDATE conversations SET deleted_at = UTC_TIMESTAMP() WHERE visitor_email = 'leah@lead.example'`);
+  p = await sam.page(`/admin/leads.php?project=${E.pj.Alpha}`);
+  assert.doesNotMatch(p.text, /Leah Lead/);
+  sql(E.cfg, `UPDATE conversations SET deleted_at = NULL WHERE visitor_email = 'leah@lead.example'`);
 });

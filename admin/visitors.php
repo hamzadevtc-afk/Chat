@@ -11,21 +11,21 @@ require __DIR__ . '/../includes/layout.php';
 $u = require_login();
 $ids = user_project_ids($u);
 $projects = $ids ? q('SELECT id, name, brand_color FROM projects WHERE id IN (' . in_placeholders($ids) . ') ORDER BY name', $ids)->fetchAll() : [];
+// One project at a time: the one picked, else the first.
 $pid = (int)($_GET['project'] ?? 0);
-if ($pid && !can_access_project($u, $pid)) {
-    $pid = 0;
+if (!$pid || !can_access_project($u, $pid)) {
+    $pid = $projects ? (int)$projects[0]['id'] : 0;
 }
 layout_start('Live visitors', 'visitors', $u, 'page-visitors');
 ?>
-<div class="live" data-live data-project="<?= $pid ?>" data-me="<?= e($u['name']) ?>">
+<div class="live" data-live data-project="<?= $pid ?>" data-me="<?= e($u['name']) ?>" data-pinned="<?= isset($_GET['project']) ? 1 : 0 ?>">
   <header class="live-head">
     <div class="live-title">
       <h1>Live visitors</h1>
       <p class="live-sum" data-live-sum aria-live="polite">Looking for visitors…</p>
     </div>
     <div class="live-tools">
-      <select data-live-project aria-label="Website">
-        <option value="0">All my websites</option>
+      <select data-live-project aria-label="Project">
         <?php foreach ($projects as $p): ?>
           <option value="<?= (int)$p['id'] ?>" <?= $pid === (int)$p['id'] ? 'selected' : '' ?>><?= e($p['name']) ?></option>
         <?php endforeach; ?>
