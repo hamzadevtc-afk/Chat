@@ -26,7 +26,7 @@ after(() => {
 
 /* ---------------- install + schema ---------------- */
 test('installer ran migrations to the latest schema', () => {
-  assert.equal(one(E.cfg, "SELECT value FROM settings WHERE name='schema_version'").value, '8');
+  assert.equal(one(E.cfg, "SELECT value FROM settings WHERE name='schema_version'").value, '10');
   for (const t of ['conversation_events', 'conversation_viewers', 'audit_log']) {
     assert.equal(sql(E.cfg, `SHOW TABLES LIKE '${t}'`).length, 1, t);
   }
@@ -699,7 +699,7 @@ test('an existing v1 database upgrades itself on the first request, idempotently
     assert.equal(p.json.messages.length, 1, 'system line is no longer shown to the visitor');
     const ev = one(cfg, "SELECT type, actor_name FROM conversation_events WHERE conversation_id=1");
     assert.deepEqual([ev.type, ev.actor_name], ['closed', 'Old Agent']);
-    assert.equal(one(cfg, "SELECT value FROM settings WHERE name='schema_version'").value, '8');
+    assert.equal(one(cfg, "SELECT value FROM settings WHERE name='schema_version'").value, '10');
     assert.equal(+one(cfg, 'SELECT last_visitor_message_id x FROM conversations WHERE id=1').x, 1);
     // run the migration again from scratch: no errors, no duplicate indexes
     sql(cfg, "DELETE FROM settings WHERE name='schema_version'");
@@ -1350,4 +1350,99 @@ test('presence light: green with the chat open, yellow when closed, red after le
   // No check-in for a while: gone.
   sql(E.cfg, `UPDATE conversations SET visitor_seen_at = UTC_TIMESTAMP() - INTERVAL 5 MINUTE WHERE id = ${cid}`);
   assert.equal(await pres(), 'left');
+});
+
+/* ---------------- Live visitors ---------------- */
+test('live visitors: every browser checks in, the team sees them, invites become a chat owned by the inviter', async () => {
+  sql(E.cfg, `UPDATE projects SET theme_json = JSON_SET(COALESCE(theme_json,'{}'), '$.prechat', 'on') WHERE id = ${E.pj.Alpha}`);
+  try {
+    const vid = 'a1b2c3d4e5f6a7b8c9d0e1f2';
+    const v = new Visitor(base, E.keys.Alpha, ORIGIN, '10.18.0.1');
+    const info = JSON.stringify({ visits: 2, first: Date.now() - 864e5, total_time: 30, total_pages: 3, session: { start: Date.now() - 125000, ref: 'https://www.google.com/', land: 'https://www.example.test/', utm: {}, pages: [{ u: 'https://www.example.test/pricing', t: 'Pricing', at: Date.now() - 60000, s: 40 }] }, prev: [], device: { mobile: false, lang: 'en-US' } });
+    let r = await v.call('ping', { vid, page: 'https://www.example.test/pricing', title: 'Pricing', open: '0', hidden: '0', info });
+    assert.equal(r.json.ok, true);
+    assert.equal(r.json.invite, undefined);
+    // Bad ids are ignored.
+    r = await v.call('ping', { vid: 'nope', page: 'https://x.test/' });
+    assert.equal(r.json.ok, true);
+
+    // The team sees them, with page, time on site, source; other teams don't.
+    let list = (await sam.api('live_visitors', {})).json.visitors;
+    let me = list.find(x => x.project_id === E.pj.Alpha && x.page_title === 'Pricing');
+    assert.ok(me, 'listed');
+    assert.equal(me.status, 'browsing');
+    assert.equal(me.visits, 2);
+    assert.equal(me.ref, 'https://www.google.com/');
+    assert.ok(Date.now() - new Date(me.arrived_at) >= 120000, 'time on site from the visit start');
+    assert.equal((await olly.api('live_visitors', {})).json.visitors.some(x => x.id === me.id), false);
+    assert.equal((await olly.api('invite_visitor', { visitor_id: me.id, body: 'hi' }, 'POST')).status, 404);
+
+    // Tab in the background, then invited by Sam.
+    await v.call('ping', { vid, page: 'https://www.example.test/pricing', title: 'Pricing', open: '0', hidden: '1' });
+    me = (await sam.api('live_visitors', {})).json.visitors.find(x => x.id === me.id);
+    assert.equal(me.status, 'idle');
+    r = await sam.api('invite_visitor', { visitor_id: me.id, body: 'Hi! Can I help with pricing?' }, 'POST');
+    assert.equal(r.json.ok, true);
+    r = await v.call('ping', { vid, page: 'https://www.example.test/pricing', open: '0', hidden: '0' });
+    assert.equal(r.json.invite.body, 'Hi! Can I help with pricing?');
+    assert.equal(r.json.invite.name, 'Sam Agent');
+    const invId = r.json.invite.id;
+    await v.call('ping', { vid, inv: String(invId), inv_state: 'seen' });
+    me = (await sam.api('live_visitors', {})).json.visitors.find(x => x.id === me.id);
+    assert.equal(me.status, 'invited');
+    assert.equal(me.invite.state, 'seen');
+
+    // A forged invite id doesn't skip the form.
+    const pass = (await v.call('config')).json.pass;
+    r = await v.call('send', { body: 'yes please', pass, vid, invite: String(invId + 5), client_id: 'invclient001' });
+    assert.equal(r.json.error, 'form_required');
+    // The real answer: a chat, invite first, owned by Sam, no form needed.
+    r = await v.call('send', { body: 'Yes please, how much is it?', pass, vid, invite: String(invId), client_id: 'invclient002' });
+    assert.equal(r.json.ok, true, JSON.stringify(r.json));
+    assert.equal(r.json.intro.sender, 'agent');
+    assert.equal(r.json.intro.body, 'Hi! Can I help with pricing?');
+    v.token = r.json.token;
+    const c = one(E.cfg, `SELECT id, assigned_user_id FROM conversations WHERE visitor_token = '${v.token}'`);
+    assert.equal(+c.assigned_user_id, E.ids.sam);
+    const d = await sam.api('messages', { conversation_id: +c.id });
+    assert.deepEqual(d.json.messages.map(m => m.sender), ['agent', 'visitor']);
+    assert.ok(d.json.events.some(e => e.type === 'invited'));
+    me = (await sam.api('live_visitors', {})).json.visitors.find(x => x.id === me.id);
+    assert.equal(me.status, 'chatting');
+    assert.equal(me.conversation_id, +c.id);
+    // The same invite can't start a second chat.
+    const v2 = new Visitor(base, E.keys.Alpha, ORIGIN, '10.18.0.1');
+    r = await v2.call('send', { body: 'again', pass, vid, invite: String(invId), client_id: 'invclient003' });
+    assert.equal(r.json.error, 'form_required');
+    // Can't invite someone already chatting.
+    assert.equal((await sam.api('invite_visitor', { visitor_id: me.id, body: 'hi' }, 'POST')).json.error, 'already_chatting');
+
+    // Leaving: shown as left; can't be invited.
+    const w = new Visitor(base, E.keys.Alpha, ORIGIN, '10.18.0.2');
+    const vid2 = 'ffffffffffffffffffff0001';
+    await w.call('ping', { vid: vid2, page: 'https://www.example.test/', title: 'Home' });
+    await w.call('ping', { vid: vid2, left: '1' });
+    const gone = (await sam.api('live_visitors', {})).json.visitors.find(x => x.page_title === 'Home');
+    assert.equal(gone.status, 'left');
+    assert.equal((await sam.api('invite_visitor', { visitor_id: gone.id, body: 'hi' }, 'POST')).json.error, 'visitor_left');
+
+    // A flood of made-up visitors from one network is capped.
+    const rowsSql = Array.from({ length: 120 }, (_, i) => `(${E.pj.Alpha}, '${String(i).padStart(24, 'e')}', '10.18.9.9', UTC_TIMESTAMP(), UTC_TIMESTAMP(), UTC_TIMESTAMP())`).join(',');
+    sql(E.cfg, `INSERT INTO live_visitors (project_id, vid, ip_bucket, arrived_at, created_at, seen_at) VALUES ${rowsSql}`);
+    const flood = new Visitor(base, E.keys.Alpha, ORIGIN, '10.18.9.9');
+    r = await flood.call('ping', { vid: 'dddddddddddddddddddd0001', page: 'https://www.example.test/' });
+    assert.equal(r.json.ok, true);
+    assert.equal(one(E.cfg, "SELECT COUNT(*) AS n FROM live_visitors WHERE vid = 'dddddddddddddddddddd0001'").n, 0);
+    sql(E.cfg, "DELETE FROM live_visitors WHERE ip_bucket = '10.18.9.9'");
+  } finally {
+    sql(E.cfg, `UPDATE projects SET theme_json = JSON_SET(COALESCE(theme_json,'{}'), '$.prechat', 'off') WHERE id = ${E.pj.Alpha}`);
+  }
+});
+
+test('live visitors page renders for agents', async () => {
+  const r = await sam.page('/admin/visitors.php');
+  assert.equal(r.status, 200);
+  assert.match(r.text, /data-live/);
+  assert.match(r.text, /Invite to chat/);
+  assert.match(r.text, /href="visitors.php"/);
 });

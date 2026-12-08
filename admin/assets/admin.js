@@ -1764,7 +1764,8 @@
       transfer_offered: ['user-check', 'offered the chat to'], transfer_requested: ['user-check', 'asked for the chat'],
       transferred: ['user-check', 'accepted the handover:'], transfer_declined: ['user-check', 'declined the handover'],
       transfer_cancelled: ['user-check', 'withdrew the handover'], taken_over: ['user-check', 'took over the chat from'],
-      claimed: ['user-check', 'became the owner (opened it first)']
+      claimed: ['user-check', 'became the owner (opened it first)'],
+      invited: ['send', 'invited the visitor from Live visitors; they answered']
     };
     function who(item) { return item.user_id === ME.id ? 'You' : (item.actor || 'Someone'); }
     function itemNode(it) {
@@ -2194,5 +2195,318 @@
         }
       }
     };
+  }
+
+  /* ================================================================== */
+  /*  Live visitors: radar + list, details, invite to chat               */
+  /* ================================================================== */
+  var liveRoot = $('[data-live]');
+  if (liveRoot) initLive(liveRoot);
+
+  function initLive(root) {
+    var L = { project: +root.dataset.project || 0, view: store('lc_live_view') === 'list' ? 'list' : 'radar', list: [], byId: {}, sel: 0, skew: 0, timer: 0, busy: false, loaded: false };
+    var radar = $('[data-radar]', root), dotsBox = $('[data-radar-dots]', root), radarWrap = $('[data-radar-wrap]', root);
+    var listWrap = $('[data-live-list]', root), rowsBox = $('[data-live-rows]', root), empty = $('[data-live-empty]', root);
+    var side = $('[data-live-side]', root), sum = $('[data-live-sum]', root), projSel = $('[data-live-project]', root);
+    var dots = {}, rows = {};
+    var STATUS = {
+      chatting: ['Chatting', 'In a chat with your team'],
+      invited: ['Invited', 'You invited them; waiting for an answer'],
+      browsing: ['Browsing', 'Reading your website now'],
+      idle: ['Tab in background', 'Your website is open in a tab they are not looking at'],
+      left: ['Left', 'Has left the website']
+    };
+
+    function now() { return Date.now() + L.skew; }
+    function onSite(v) { return Math.max(0, ((v.left_at ? new Date(v.left_at) : now()) - new Date(v.arrived_at)) / 1000); }
+    function who(v) { return v.name || v.label; }
+    function place(v) { var g = v.geo || {}; return [g.city, g.country].filter(Boolean).join(', '); }
+    function initials(v) {
+      if (v.geo && v.geo.cc && flag(v.geo.cc)) return flag(v.geo.cc);
+      if (v.name) return v.name.split(/\s+/).filter(Boolean).slice(0, 2).map(function (w) { return w.charAt(0); }).join('').toUpperCase();
+      return '';
+    }
+    function deviceText(v, brief) {
+      var p = parseUA(v.user_agent), d = v.device || {};
+      var b = p.browser && p.browser.replace(/ [\d.]+$/, '');
+      return brief ? [p.type || (d.mobile ? 'Phone' : 'Computer'), b].filter(Boolean).join(' · ')
+        : [p.type || (d.mobile ? 'Phone' : 'Computer'), p.browser, p.os].filter(Boolean).join(' · ');
+    }
+    function pageText(v) { return v.page_title || path(v.page_url) || '—'; }
+    function hash(n) { n = (n * 2654435761) >>> 0; return n / 4294967296; }
+
+    function setView(vw) {
+      L.view = vw; store('lc_live_view', vw);
+      $$('[data-live-view]', root).forEach(function (b) { var on = b.dataset.liveView === vw; b.classList.toggle('on', on); b.setAttribute('aria-selected', on ? 'true' : 'false'); });
+      render();
+    }
+    $$('[data-live-view]', root).forEach(function (b) { b.onclick = function () { setView(b.dataset.liveView); }; });
+    projSel.onchange = function () {
+      L.project = +projSel.value;
+      var u = new URL(location.href);
+      if (L.project) u.searchParams.set('project', L.project); else u.searchParams.delete('project');
+      history.replaceState(null, '', u.pathname + u.search);
+      load(true);
+    };
+
+    function load(force) {
+      clearTimeout(L.timer);
+      if (L.busy && !force) return;
+      L.busy = true;
+      api('live_visitors', { project_id: L.project }).then(function (j) {
+        L.busy = false; L.loaded = true;
+        L.skew = new Date(j.now) - Date.now();
+        L.list = j.visitors; L.byId = {};
+        L.list.forEach(function (v) { L.byId[v.id] = v; });
+        render();
+        next();
+      }, function () { L.busy = false; next(true); });
+    }
+    function next(failed) { L.timer = setTimeout(load, document.hidden ? 30000 : failed ? 15000 : 6000); }
+    document.addEventListener('visibilitychange', function () { if (!document.hidden) load(); });
+
+    function render() {
+      var here = L.list.filter(function (v) { return v.status !== 'left'; });
+      var n = function (s) { return here.filter(function (v) { return v.status === s; }).length; };
+      var gone = L.list.length - here.length;
+      sum.textContent = !L.loaded ? 'Looking for visitors…' : here.length
+        ? here.length + (here.length === 1 ? ' person' : ' people') + ' on your website' + (L.project ? '' : 's') + ' now'
+          + (n('chatting') ? ' · ' + n('chatting') + ' chatting' : '') + (n('invited') ? ' · ' + n('invited') + ' invited' : '')
+          + (gone ? ' · ' + gone + ' left in the last 10 min' : '')
+        : 'Nobody on your website' + (L.project ? '' : 's') + ' right now' + (gone ? ' · ' + gone + ' left in the last 10 min' : '');
+      empty.hidden = !L.loaded || L.list.length > 0;
+      radarWrap.hidden = L.view !== 'radar' || (L.loaded && !L.list.length);
+      listWrap.hidden = L.view !== 'list' || !L.list.length;
+      if (L.view === 'radar') renderRadar(here); else renderList();
+      if (L.sel && !L.byId[L.sel]) closeSide();
+      else if (L.sel) renderSide(L.byId[L.sel]);
+    }
+
+    /* ---------- radar ---------- */
+    var BANDS = [[0, 60, .1, .3], [60, 300, .32, .52], [300, 900, .54, .74], [900, Infinity, .76, .94]];
+    function spot(v) {
+      var t = onSite(v), b = BANDS[0];
+      for (var i = 0; i < BANDS.length; i++) if (t >= BANDS[i][0] && t < BANDS[i][1]) b = BANDS[i];
+      var f = b[1] === Infinity ? Math.min(1, (t - b[0]) / 3600) : (t - b[0]) / (b[1] - b[0]);
+      var r = b[2] + (b[3] - b[2]) * Math.max(0, Math.min(1, f));
+      var a = hash(v.id) * Math.PI * 2;
+      return [r * Math.cos(a), r * Math.sin(a)];
+    }
+    function renderRadar(here) {
+      var seen = {};
+      // Spread out people who would sit on top of each other.
+      var pts = here.map(function (v) { return { v: v, p: spot(v) }; });
+      for (var k = 0; k < (pts.length > 150 ? 0 : 8); k++) pts.forEach(function (a) {
+        pts.forEach(function (b) {
+          if (a === b) return;
+          var dx = a.p[0] - b.p[0], dy = a.p[1] - b.p[1], d = Math.sqrt(dx * dx + dy * dy) || .001;
+          if (d < .13) { var m = (.13 - d) / 2 / d; a.p[0] += dx * m; a.p[1] += dy * m; }
+        });
+      });
+      pts.forEach(function (x) {
+        var v = x.v;
+        seen[v.id] = 1;
+        var d = dots[v.id];
+        if (!d) {
+          d = dots[v.id] = el('button', 'rdot', null, dotsBox);
+          d.type = 'button';
+          d._face = el('span', 'rface', null, d);
+          d._tip = el('span', 'rtip', null, d);
+          d.onclick = function () { select(v.id); };
+        }
+        var r = Math.sqrt(x.p[0] * x.p[0] + x.p[1] * x.p[1]);
+        if (r > .95) { x.p[0] *= .95 / r; x.p[1] *= .95 / r; }
+        d.style.left = (50 + x.p[0] * 50) + '%';
+        d.style.top = (50 + x.p[1] * 50) + '%';
+        d.className = 'rdot ' + v.status + (v.chat_open ? ' open' : '') + (L.sel === v.id ? ' sel' : '');
+        var ini = initials(v);
+        if (d._face.textContent !== ini) d._face.textContent = ini;
+        d._face.classList.toggle('anon', !ini);
+        d.style.setProperty('--pc', v.brand_color || '#6A36AE');
+        d._tip.textContent = who(v) + (place(v) ? ' · ' + place(v) : '') + '\n' + pageText(v) + '\n' + dur(onSite(v)) + ' on site · ' + STATUS[v.status][0];
+        d.setAttribute('aria-label', who(v) + ', ' + STATUS[v.status][0] + ', ' + dur(onSite(v)) + ' on the site' + (place(v) ? ', ' + place(v) : ''));
+      });
+      Object.keys(dots).forEach(function (id) { if (!seen[id]) { dots[id].remove(); delete dots[id]; } });
+    }
+
+    /* ---------- list ---------- */
+    function renderList() {
+      var seen = {}, order = L.list.slice().sort(function (a, b) {
+        var la = a.status === 'left' ? 1 : 0, lb = b.status === 'left' ? 1 : 0;
+        return la - lb || new Date(a.arrived_at) - new Date(b.arrived_at);
+      });
+      order.forEach(function (v, i) {
+        seen[v.id] = 1;
+        var tr = rows[v.id];
+        if (!tr) {
+          tr = rows[v.id] = el('tr', 'lrow');
+          tr.tabIndex = 0;
+          tr.onclick = function (e) { if (!e.target.closest('button,a')) select(v.id); };
+          tr.onkeydown = function (e) { if (e.key === 'Enter' && e.target === tr) select(v.id); };
+        }
+        fillRow(tr, v);
+        if (rowsBox.children[i] !== tr) rowsBox.insertBefore(tr, rowsBox.children[i] || null);
+      });
+      Object.keys(rows).forEach(function (id) { if (!seen[id]) { rows[id].remove(); delete rows[id]; } });
+    }
+    function fillRow(tr, v) {
+      var sig = JSON.stringify([v.status, v.name, v.page_url, v.page_title, v.geo, v.chat_open, v.invite && v.invite.state, Math.floor(onSite(v) / 30), L.sel === v.id]);
+      if (tr._sig === sig) return;
+      tr._sig = sig;
+      tr.className = 'lrow ' + v.status + (L.sel === v.id ? ' sel' : '');
+      tr.textContent = '';
+      var c1 = el('td', 'lv-who', null, tr);
+      var av = el('span', 'lv-av ' + v.status, initials(v) || null, c1);
+      if (!initials(v)) icon('user', av);
+      var nm = el('span', 'lv-nm', null, c1);
+      el('strong', '', who(v), nm);
+      el('small', '', [place(v), v.visits > 1 ? 'Visit ' + v.visits : 'New visitor', L.project ? '' : v.project_name].filter(Boolean).join(' · '), nm);
+      var c2 = el('td', 'lv-page', null, tr);
+      var a = el('a', '', pageText(v), c2); a.href = v.page_url || '#'; a.target = '_blank'; a.rel = 'noopener noreferrer'; a.title = v.page_url || '';
+      el('small', '', v.pages + (v.pages === 1 ? ' page' : ' pages') + ' this visit', c2);
+      el('td', 'lv-time', dur(onSite(v)), tr);
+      el('td', 'lv-src', sourceName(v.ref, v.utm).replace(/ — .*/, ''), tr);
+      el('td', 'lv-dev', deviceText(v, true), tr).title = deviceText(v);
+      var st = el('td', '', null, tr);
+      var pill = el('span', 'lv-pill ' + v.status, null, st);
+      el('i', 'lv-c ' + v.status, null, pill);
+      pill.appendChild(document.createTextNode(STATUS[v.status][0] + (v.status === 'browsing' && v.chat_open ? ' · chat open' : '')));
+      pill.title = STATUS[v.status][1];
+      actionBtn(el('td', 'lv-act', null, tr), v, true);
+    }
+    function actionBtn(box, v, small) {
+      if (v.conversation_id) {
+        var a = el('a', 'btn ' + (small ? 'ghost sm' : 'primary'), null, box);
+        a.href = 'inbox.php?c=' + v.conversation_id;
+        icon('message', a); el('span', 'lbl', 'Open chat', a);
+        a.title = 'Open chat';
+        return a;
+      }
+      if (v.status === 'left') return null;
+      var b = btn(v.status === 'invited' ? 'Invite again' : 'Invite to chat', small ? 'ghost sm' : 'primary', 'send', box);
+      b.title = v.status === 'invited' ? 'Invite again' : 'Invite to chat';
+      b.onclick = function (e) { e.stopPropagation(); inviteDialog(v); };
+      return b;
+    }
+
+    /* ---------- details panel ---------- */
+    function select(id) {
+      L.sel = id;
+      side.hidden = false;
+      root.classList.add('has-side');
+      render();
+      var f = $('.lv-side-close', side); if (f && window.innerWidth < 900) f.focus();
+    }
+    function closeSide() {
+      L.sel = 0; side.hidden = true; side.textContent = ''; side._sig = '';
+      root.classList.remove('has-side');
+      Object.keys(dots).forEach(function (k) { dots[k].classList.remove('sel'); });
+    }
+    function renderSide(v) {
+      var sig = JSON.stringify(v) + Math.floor(onSite(v) / 15);
+      if (side._sig === sig) return;
+      side._sig = sig;
+      var keep = side.scrollTop;
+      side.textContent = '';
+      var x = btn('', 'ghost sm lv-side-close', 'x', side, 'Close details');
+      x.onclick = closeSide;
+      var top = el('div', 'lv-side-top', null, side);
+      var av = el('span', 'lv-av big ' + v.status, initials(v) || null, top);
+      if (!initials(v)) icon('user', av);
+      var tt = el('div', '', null, top);
+      el('h2', '', who(v), tt);
+      if (v.email) el('div', 'muted small', v.email, tt);
+      var pill = el('span', 'lv-pill ' + v.status, null, tt);
+      el('i', 'lv-c ' + v.status, null, pill);
+      pill.appendChild(document.createTextNode(STATUS[v.status][1]));
+      var acts = el('div', 'lv-side-acts', null, side);
+      actionBtn(acts, v, false);
+      if (v.invite && (v.invite.state === 'sent' || v.invite.state === 'seen' || v.invite.state === 'dismissed') && !v.conversation_id) {
+        var iv = el('div', 'lv-invite ' + v.invite.state, null, side);
+        el('strong', '', v.invite.state === 'dismissed' ? 'They closed the invite' : v.invite.state === 'seen' ? 'Invite shown to them' : 'Invite sent — not shown yet', iv);
+        el('p', '', '“' + v.invite.body + '”', iv);
+        el('small', 'muted', (v.invite.by || 'Someone') + ' · ' + ago(v.invite.at), iv);
+      }
+      var dl = el('dl', 'lv-facts', null, side);
+      function fact(k, val, ic) { if (!val) return null; var dt = el('dt', '', null, dl); if (ic) icon(ic, dt); dt.appendChild(document.createTextNode(k)); return el('dd', '', val, dl); }
+      var dt0 = el('dt', '', null, dl); icon('eye', dt0); dt0.appendChild(document.createTextNode(v.status === 'left' ? 'Last page' : 'Now reading'));
+      var dd0 = el('dd', '', null, dl);
+      var pa = el('a', '', pageText(v), dd0); pa.href = v.page_url || '#'; pa.target = '_blank'; pa.rel = 'noopener noreferrer';
+      if (v.page_url) el('small', 'muted', short(v.page_url), dd0);
+      fact('On the site', dur(onSite(v)) + (v.status === 'left' ? ' (left ' + ago(v.left_at) + ')' : ''), 'clock');
+      fact('Visits', v.visits > 1 ? 'Returning — visit number ' + v.visits : 'First visit', 'restore');
+      fact('Came from', sourceName(v.ref, v.utm), 'link');
+      var g = v.geo || {};
+      fact('Location', (flag(g.cc) ? flag(g.cc) + ' ' : '') + ([g.city, g.region, g.country].filter(uniq).filter(Boolean).join(', ') || 'Looking up…'), 'globe');
+      if (g.vpn) fact('Network', 'VPN, proxy or data centre' + (g.org ? ' (' + g.org + ')' : ''), 'alert');
+      else if (g.org) fact('Network', g.org, 'wifi-off');
+      fact('Device', deviceText(v), (v.device && v.device.mobile) ? 'smartphone' : 'monitor');
+      if (v.device && v.device.lang) fact('Language', v.device.lang + (v.device.tz ? ' · ' + v.device.tz : ''), 'globe');
+      if (!L.project) fact('Website', v.project_name, 'grid');
+      if (v.ip) fact('IP address', v.ip, 'info');
+      if (v.page_list && v.page_list.length) {
+        el('h3', 'lv-h', 'Pages this visit', side);
+        var ol = el('ol', 'lv-pages', null, side);
+        v.page_list.slice().reverse().forEach(function (p) {
+          var li = el('li', '', null, ol);
+          var a = el('a', '', p.t || path(p.u), li); a.href = p.u; a.target = '_blank'; a.rel = 'noopener noreferrer';
+          el('small', 'muted', dur(p.s), li);
+        });
+      }
+      side.scrollTop = keep;
+    }
+    document.addEventListener('keydown', function (e) { if (e.key === 'Escape' && L.sel && !$('dialog[open]')) closeSide(); });
+
+    /* ---------- invite ---------- */
+    var dlg = $('[data-invite-modal]'), body = $('[data-invite-body]', dlg), quick = $('[data-invite-quick]', dlg);
+    var me = (root.dataset.me || '').split(/\s+/)[0];
+    function inviteDialog(v) {
+      $('[data-invite-title]', dlg).textContent = 'Invite ' + who(v) + ' to chat';
+      $('[data-invite-sub]', dlg).textContent = 'Reading: ' + pageText(v);
+      var pg = pageText(v);
+      var opts = [
+        'Hi there! 👋 I\'m ' + me + ' from ' + v.project_name + '. Can I help you find anything?',
+        'Hi! I see you\'re looking at “' + pg.slice(0, 60) + '”. Any questions I can answer?',
+        'Hello! If you have a question, I\'m right here and happy to help.'
+      ];
+      body.value = opts[0];
+      quick.textContent = '';
+      opts.forEach(function (t, i) {
+        var q = btn(i === 0 ? 'Friendly hello' : i === 1 ? 'About this page' : 'Short and simple', 'ghost sm', null, quick);
+        q.onclick = function () { body.value = t; body.focus(); };
+      });
+      dlg._v = v;
+      dlg.showModal();
+      body.focus();
+      body.setSelectionRange(body.value.length, body.value.length);
+    }
+    $('[data-invite-cancel]', dlg).onclick = function () { dlg.close(); };
+    body.onkeydown = function (e) { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); $('[data-invite-form]', dlg).requestSubmit(); } };
+    $('[data-invite-form]', dlg).onsubmit = function (e) {
+      e.preventDefault();
+      var v = dlg._v, text = body.value.trim(), b = $('[data-invite-send]', dlg);
+      if (!text) { body.focus(); return; }
+      busy(b, true);
+      api('invite_visitor', { visitor_id: v.id, body: text }, 'POST').then(function () {
+        busy(b, false); dlg.close();
+        toast('Invite sent to ' + who(v) + '. If they answer, the chat comes to you.');
+        load(true);
+      }, function (err) {
+        busy(b, false);
+        var m = err.message === 'visitor_left' ? who(v) + ' has just left the website.' : err.message === 'already_chatting' ? who(v) + ' is already in a chat.' : errText(err);
+        toast('Could not send the invite. ' + m, 'error');
+        if (err.message !== 'network') { dlg.close(); load(true); }
+      });
+    };
+
+    // Time on site ticks every second without asking the server.
+    setInterval(function () {
+      if (document.hidden || !L.loaded) return;
+      if (L.view === 'list') L.list.forEach(function (v) { var tr = rows[v.id]; if (tr && tr.children[2]) tr.children[2].textContent = dur(onSite(v)); });
+      else renderRadar(L.list.filter(function (v) { return v.status !== 'left'; }));
+    }, 1000);
+
+    setView(L.view);
+    load(true);
   }
 })();

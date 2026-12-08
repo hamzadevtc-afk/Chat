@@ -42,6 +42,8 @@ $routes = [
     'upload_image'         => 'POST',
     'bulk'                 => 'POST',
     'empty_trash'          => 'POST',
+    'live_visitors'        => 'GET',
+    'invite_visitor'       => 'POST',
 ];
 if (!isset($routes[$action])) {
     json_err('unknown_action', 400);
@@ -843,6 +845,25 @@ try {
                 return ['done' => count($done), 'skipped' => count($ids) - count($done)];
             });
             json_ok($res + ['retention_days' => trash_retention_days()]);
+
+        /* ------------------------------------------------------------------
+         * Live visitors: everyone on the websites now; invite one to chat.
+         * ---------------------------------------------------------------- */
+        case 'live_visitors':
+            $pid = (int)($in['project_id'] ?? 0);
+            $list = live_list($pid ? array_values(array_intersect([$pid], $pids)) : $pids);
+            json_ok(['visitors' => $list, 'now' => iso(gmdate('Y-m-d H:i:s'))]);
+
+        case 'invite_visitor':
+            $body = clean_text($in['body'] ?? '');
+            if ($body === '' || mb_strlen($body) > 500) {
+                json_err('invalid_message', 422);
+            }
+            $err = live_invite($u, (int)($in['visitor_id'] ?? 0), $body);
+            if ($err) {
+                json_err($err, $err === 'not_found' ? 404 : 409);
+            }
+            json_ok();
 
         case 'empty_trash':
             if (!is_admin($u)) {

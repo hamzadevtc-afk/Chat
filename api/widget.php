@@ -36,7 +36,7 @@ $action = (string)($_GET['action'] ?? '');
 $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
 $in = $method === 'POST' ? $_POST : $_GET;
 
-if (!in_array($action, ['config', 'send', 'poll', 'history', 'identify', 'track'], true)) {
+if (!in_array($action, ['config', 'send', 'poll', 'history', 'identify', 'track', 'ping'], true)) {
     json_err('unknown_action', 400);
 }
 if ($action === 'config' ? $method !== 'GET' : $method !== 'POST') {
@@ -130,6 +130,10 @@ try {
             q('UPDATE conversations SET visitor_name = COALESCE(?, visitor_name), visitor_email = COALESCE(?, visitor_email) WHERE id = ?',
                 [$name, $email, $conv['id']]);
             json_ok();
+
+        case 'ping': // the light check-in behind the Live visitors page (every visitor, chat or not)
+            $inv = live_ping($pid, $in, $settings);
+            json_ok($inv ? ['invite' => $inv] : []);
 
         case 'track':
             $conv = find_conversation($pid, (string)($in['token'] ?? ''));
@@ -324,11 +328,13 @@ function action_send(array $project, array $settings): never
                 $pdo->rollBack();
                 json_err('rate_limited', 429);
             }
-            if ($settings['prechat'] === 'on' && !$form) {
+            // Answering an agent's invite: the agent reached out, so no form; the chat is theirs.
+            $invite = live_invite_for_send($pid, $in);
+            if ($settings['prechat'] === 'on' && !$form && !$invite) {
                 $pdo->rollBack();
                 json_err('form_required', 422); // the chat box shows the form; nothing gets in without it
             }
-            if ($settings['prechat'] !== 'on' && $settings['ask_details'] === 'required' && (!$name || !$email)) {
+            if ($settings['prechat'] !== 'on' && !$invite && $settings['ask_details'] === 'required' && (!$name || !$email)) {
                 $pdo->rollBack();
                 json_err('details_required', 422);
             }
@@ -341,6 +347,19 @@ function action_send(array $project, array $settings): never
                VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, \'open\', UTC_TIMESTAMP(), UTC_TIMESTAMP(), ?)',
                 [$pid, $token, $name, $email, $form['phone'] ?? null, $form['topic'] ?? null, $pageUrl, $referrer, $ip, $bucket, $ua, $trust]);
             $convId = (int)$pdo->lastInsertId();
+            if ($invite) {
+                // The inviter, if they are still on this project's team.
+                $by = q("SELECT u.id, u.name FROM users u WHERE u.id = ? AND (u.role = 'admin' OR EXISTS (SELECT 1 FROM project_users pu WHERE pu.project_id = ? AND pu.user_id = u.id))",
+                    [(int)$invite['invite_by'], $pid])->fetch() ?: null;
+                q("INSERT INTO messages (conversation_id, sender, user_id, body, created_at) VALUES (?, 'agent', ?, ?, ?)",
+                    [$convId, $by['id'] ?? null, $invite['invite_body'], $invite['invite_at']]);
+                $introId = (int)$pdo->lastInsertId();
+                if ($by) {
+                    q('UPDATE conversations SET assigned_user_id = ? WHERE id = ?', [(int)$by['id'], $convId]);
+                }
+                q("UPDATE live_visitors SET invite_state = 'accepted', conversation_id = ? WHERE id = ?", [$convId, (int)$invite['id']]);
+                log_event($convId, $by, 'invited', null);
+            }
         } else {
             $convId = (int)$conv['id'];
             $token = $conv['visitor_token'];
@@ -390,11 +409,18 @@ function action_send(array $project, array $settings): never
     }
 
     touch_visitor($convId, clean_visitor_info($in['info'] ?? null), true);
+    if (($vid = live_vid($in['vid'] ?? '')) !== '') { // the Live visitors page shows them as chatting at once
+        q('UPDATE live_visitors SET conversation_id = ? WHERE project_id = ? AND vid = ?', [$convId, $pid, $vid]);
+    }
     // After the visitor already has the answer: ring the team's phones, look up the IP.
     after_response(fn() => push_visitor_message($convId, $msgId));
     after_response(fn() => refresh_ip_info($convId));
     $m = q('SELECT * FROM messages WHERE id = ?', [$msgId])->fetch();
-    json_ok(['token' => $token, 'online' => $online, 'message' => visitor_message_out($m)]);
+    $out = ['token' => $token, 'online' => $online, 'message' => visitor_message_out($m)];
+    if (!empty($introId)) { // the invite, now the chat's first message, so the chat box can put it above
+        $out['intro'] = load_messages($convId, $introId - 1, 0, $settings)[0][0] ?? null;
+    }
+    json_ok($out);
 }
 
 /* ---------- form before the chat ---------- */

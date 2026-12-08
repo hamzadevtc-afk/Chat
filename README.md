@@ -86,6 +86,15 @@ Messages and phone notifications work the same in every mode. The Online/Away bu
 - **Select** (above the list): tick chats, or **Select all** shown, shift-click for a range. Then **Export**, **Move to Trash** (admins), or in the Trash **Restore** / **Delete forever**. **Empty Trash** (admins) erases every chat in the Trash after you type DELETE. Moving to Trash can be undone from the toast.
 - **Export**: from a chat's header or a selection, as a text file (easy to read) or a spreadsheet (.csv for Excel / Google Sheets), with times in your time zone. Exports are recorded in the audit log.
 
+## Form before the chat
+Project → **Form before the chat**: visitors give name and email (phone and a speciality / department drop-down can be required, optional or hidden; you write the choices). Sending the form starts the chat in your inbox at once and shows the visitor a "we're bringing someone in" message you can reword (`{name}` = their first name). Without the form no chat can start, which keeps most spam out.
+
+## Where the visitor is (green / yellow / red)
+In the inbox list, the chat header and the visitor panel: **green** = their chat box is open, **yellow** = still on your website with the chat closed or the tab in the background, **red** = left the website.
+
+## Live visitors
+**Live visitors** in the menu shows everyone on your websites now, even people who never start a chat: a radar (rings = time on the site, flags = country) or a list, with the page they're reading, where they came from, device, new or returning. **Invite to chat** pops your message up in their chat box with your name; if they answer, the chat starts with your invite and is yours. Each chat box checks in about every 25 s (60 s in a background tab): one small database row per visitor, removed after a day.
+
 ## Chat box pictures
 
 On each project page, **Avatar / logo picture** and **Launcher image** have an *Upload picture* button (PNG, JPG, WebP or GIF, up to 5 MB). The picture is checked, shrunk to 256 px and kept in the database (table `images`, served by `api/image.php`), so redeploying never loses it and nothing uploaded can run as code. Browsers keep each picture for a year; a new upload gets a new address. Pictures no project uses are removed a day later. Without a picture the avatar shows letters (*Avatar letters*, e.g. TD) on *Avatar background*.

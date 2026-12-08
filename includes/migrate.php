@@ -8,7 +8,7 @@
  */
 declare(strict_types=1);
 
-const SCHEMA_VERSION = 9;
+const SCHEMA_VERSION = 10;
 
 /**
  * Called on every request: one primary-key lookup. (No file cache: a cached
@@ -101,6 +101,10 @@ function migrate(): void
         if ($v < 9) {
             migrate_v9();
             q("INSERT INTO settings (name, value) VALUES ('schema_version', '9') ON DUPLICATE KEY UPDATE value = '9'");
+        }
+        if ($v < 10) {
+            migrate_v10();
+            q("INSERT INTO settings (name, value) VALUES ('schema_version', '10') ON DUPLICATE KEY UPDATE value = '10'");
         }
     } finally {
         $pdo->query("SELECT RELEASE_LOCK('lc_migrate')");
@@ -360,4 +364,40 @@ function migrate_v9(): void
     if (!column_exists('messages', 'kind')) {
         db()->exec('ALTER TABLE messages ADD COLUMN kind VARCHAR(16) NULL');
     }
+}
+
+/**
+ * v10: Live visitors. One row per browser per website, kept up to date by the chat box's light
+ * check-in (every 25-60 s), so the team can see who is on the site now and invite them to chat.
+ * Rows a day old are removed.
+ */
+function migrate_v10(): void
+{
+    db()->exec("CREATE TABLE IF NOT EXISTS live_visitors (
+        id              INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+        project_id      INT UNSIGNED NOT NULL,
+        vid             CHAR(24) NOT NULL,
+        conversation_id INT UNSIGNED NULL,
+        ip_address      VARCHAR(45) NULL,
+        ip_bucket       VARCHAR(45) NULL,
+        user_agent      VARCHAR(255) NULL,
+        page_url        VARCHAR(1000) NULL,
+        page_title      VARCHAR(160) NULL,
+        info_json       MEDIUMTEXT NULL,
+        geo_json        VARCHAR(600) NULL,
+        widget_open     TINYINT(1) NOT NULL DEFAULT 0,
+        tab_hidden      TINYINT(1) NOT NULL DEFAULT 0,
+        arrived_at      DATETIME NOT NULL,
+        created_at      DATETIME NOT NULL,
+        seen_at         DATETIME NOT NULL,
+        left_at         DATETIME NULL,
+        invite_body     VARCHAR(500) NULL,
+        invite_by       INT UNSIGNED NULL,
+        invite_at       DATETIME NULL,
+        invite_state    VARCHAR(10) NULL,
+        UNIQUE KEY uq_vid (project_id, vid),
+        KEY idx_seen (project_id, seen_at),
+        KEY idx_bucket (ip_bucket, created_at),
+        FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
 }

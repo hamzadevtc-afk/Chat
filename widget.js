@@ -469,7 +469,7 @@
     gx.type = 'button';
     gx.setAttribute('aria-label', 'Dismiss greeting');
     gx.innerHTML = svg('close');
-    gx.onclick = function (e) { e.stopPropagation(); hideGreeting('dismissed'); clearTimeout(aoTimer); };
+    gx.onclick = function (e) { e.stopPropagation(); hideGreeting('dismissed'); clearTimeout(aoTimer); dismissInvite(); };
     gr.onclick = function () { hideGreeting(true); setOpen(true); };
 
     lbl = h('button', 'lbl', wrap);
@@ -687,6 +687,7 @@
       if (!MOBILE() && !PREVIEW && !auto) (preActive() ? preF.name.el : ta).focus();
     } else if (focusLauncher) launcher.focus();
     if (token && !PREVIEW && openSent !== o) poll(); // the team sees open/closed at once
+    if (!PREVIEW && C) ping();
     if (!o && PREVIEW) scheduleGreeting();
     schedule();
   }
@@ -744,6 +745,7 @@
   function dropToken() { token = null; put('t', null); preSent = false; renderPre(); }
   function needForm() {
     if (C.prechat === 'on' && !token) return false; // the form before the chat asks instead
+    if (invite && !token && online) return false; // answering an agent's invite
     return (C.ask_details === 'required' && !(vName && vEmail)) || (!online && !vEmail);
   }
   function maybeForm() {
@@ -822,7 +824,7 @@
   function preTopics() {
     return String(C.prechat_topics || '').split(/\r?\n/).map(function (t) { return t.trim(); }).filter(function (t, i, a) { return t && a.indexOf(t) === i; });
   }
-  function preActive() { return !!C && C.prechat === 'on' && !token && !preSent; }
+  function preActive() { return !!C && C.prechat === 'on' && !token && !preSent && !invite; } // an agent's invite is answered directly
   function renderPre() {
     if (!pre || !C) return;
     var on = preActive();
@@ -907,7 +909,7 @@
         return cfToken(function (t) { cf = t; preBusy(true); go(); });
       }
       req('send', {
-        token: token || '', form: '1', name: v.name, email: v.email, phone: v.phone, topic: v.topic, client_id: id,
+        token: token || '', form: '1', vid: VID, name: v.name, email: v.email, phone: v.phone, topic: v.topic, client_id: id,
         page_url: location.href.slice(0, 1000), referrer: document.referrer.slice(0, 1000),
         pass: PASS || null, cf: CF_KEY ? cf : null, hp: hpField ? hpField.value : '', info: J.info(true)
       }, function (err, j) {
@@ -1027,6 +1029,7 @@
     var cf = x.cf || ''; x.cf = null;
     req('send', {
       token: token || '', body: text, name: vName, email: vEmail, client_id: id,
+      vid: VID, invite: invite && newChat ? invite.id : null,
       page_url: location.href.slice(0, 1000), referrer: document.referrer.slice(0, 1000),
       pass: PASS || null, // needed whenever this message may start a new chat (also after one was deleted)
       cf: newChat && CF_KEY ? cf : null, hp: hpField ? hpField.value : '',
@@ -1076,6 +1079,12 @@
       retries = 0;
       var first = !token;
       if (first || token !== j.token) { token = j.token; put('t', token); }
+      if (j.intro) { // the invite this answered is now the chat's first message
+        dropInviteNode();
+        if (!seen[j.intro.id]) { var iv = msgNode(j.intro); list.insertBefore(iv, row.parentNode === list ? row : null); agentIds.push(j.intro.id); }
+        if (j.intro.id > readId) { readId = j.intro.id; put('r', String(readId)); }
+      }
+      if (first) invite = null;
       online = j.online;
       renderState();
       var mid = j.message.id;
@@ -1133,6 +1142,90 @@
     });
   }
 
+  /*
+   * ---------- Live visitors check-in ----------
+   * A small anonymous id for this browser, the page being read, and whether the chat box is open.
+   * On arrival, every 25 s while the tab is shown (60 s in the background), when the chat opens
+   * or closes, and once more when the page closes. The answer can carry an agent's invite.
+   */
+  var VID = get('vid');
+  if (!/^[a-f0-9]{24}$/.test(VID || '')) { VID = cid(); put('vid', VID); }
+  var pingT = 0, pingBusy = false, invite = null, invAck = null, invNode = null, lastPingInfo = 0;
+  function pingData() {
+    var d = { vid: VID, page: location.href.slice(0, 1000), title: (document.title || '').slice(0, 160),
+      open: isOpen && !document.hidden ? 1 : 0, hidden: document.hidden ? 1 : 0, token: token || null };
+    if (Date.now() - lastPingInfo > 60000) { var i = J.info(true); if (i) { d.info = i; lastPingInfo = Date.now(); } }
+    if (invAck) { d.inv = invAck[0]; d.inv_state = invAck[1]; }
+    return d;
+  }
+  function ping() {
+    if (PREVIEW || !C) return;
+    clearTimeout(pingT);
+    if (pingBusy) { pingT = setTimeout(ping, 1000); return; }
+    pingBusy = true;
+    var ack = invAck;
+    req('ping', pingData(), function (err, j) {
+      pingBusy = false;
+      if (!err && ack === invAck) invAck = null;
+      if (!err) gotInvite(j.invite || null);
+      pingT = setTimeout(ping, document.hidden ? 60000 : 25000);
+    });
+  }
+  window.addEventListener('pagehide', function () {
+    if (PREVIEW || !C || !navigator.sendBeacon) return;
+    var p = new URLSearchParams(), d = pingData();
+    p.append('key', KEY);
+    for (var k in d) if (d[k] != null) p.append(k, d[k]);
+    p.append('left', '1');
+    try { navigator.sendBeacon(API + '?action=ping', p); } catch (e) {}
+  });
+  document.addEventListener('visibilitychange', function () { if (C && !PREVIEW) ping(); });
+  ['pushState', 'replaceState'].forEach(function (m) { // single-page sites: the new page shows at once
+    var o = history[m];
+    if (typeof o === 'function') history[m] = function () { var r = o.apply(this, arguments); setTimeout(function () { if (C && !PREVIEW) ping(); }, 50); return r; };
+  });
+
+  /* An agent's invite: pops up like the greeting, with their name; answering starts the chat. */
+  function gotInvite(inv) {
+    if (token) inv = null;
+    var dismissed = +get('invx') || 0;
+    if (inv && inv.id === dismissed) inv = null;
+    if (!inv) {
+      if (invite && !token) { invite = null; dropInviteNode(); renderPre(); }
+      return;
+    }
+    if (invite && invite.id === inv.id) return;
+    invite = inv;
+    invAck = [inv.id, 'seen'];
+    showInviteNode();
+    renderPre();
+    if (isOpen) { scrollEnd(); ding(); ping(); return; }
+    clearTimeout(grTimer);
+    grName.textContent = inv.name || C.greeting_name || C.header_title || '';
+    grText.textContent = inv.body;
+    gr.classList.remove('out');
+    gr.hidden = false;
+    grBadge.hidden = false;
+    lbl.hidden = true;
+    ding();
+    ping(); // tell the team it was shown
+  }
+  function showInviteNode() {
+    dropInviteNode();
+    invNode = msgNode({ sender: 'agent', name: invite.name, body: invite.body, created_at: new Date(invite.id * 1000).toISOString() });
+    list.appendChild(invNode);
+  }
+  function dropInviteNode() { if (invNode) { invNode.remove(); invNode = null; } }
+  function dismissInvite() {
+    if (!invite || token) return;
+    put('invx', String(invite.id));
+    invAck = [invite.id, 'dismissed'];
+    invite = null;
+    dropInviteNode();
+    renderPre();
+    ping();
+  }
+
   /* ---------- start ---------- */
   function start() {
     build();
@@ -1162,6 +1255,7 @@
       online = C.online;
       applyConfig();
       if (token) poll();
+      ping();
       if (get('o') === '1' && !MOBILE()) setOpen(true);
       else { scheduleGreeting(); scheduleAutoOpen(); }
     });
