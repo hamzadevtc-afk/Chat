@@ -342,6 +342,16 @@ function widget_fields(): array
         'hours'            => ['group' => 'Availability', 'label' => 'Working hours', 'type' => 'hours', 'default' => 'mon 09:00-17:00,tue 09:00-17:00,wed 09:00-17:00,thu 09:00-17:00,fri 09:00-17:00', 'help' => 'Untick a day to be away all day. An end time earlier than the start runs past midnight (e.g. 22:00 – 06:00).'],
         'hours_tz'         => ['group' => 'Availability', 'label' => 'Time zone of these hours', 'type' => 'tz', 'default' => 'UTC'],
 
+        // ---- Form before the chat
+        'prechat'            => ['group' => 'Form before the chat', 'label' => 'Ask for details before the chat starts', 'default' => 'off', 'help' => 'Visitors fill in a short form before they can write. The chat starts in your inbox the moment they submit it, so you can greet them first. Also keeps most spam out.'] + $sel(['on' => 'On', 'off' => 'Off']),
+        'prechat_intro'      => ['group' => 'Form before the chat', 'label' => 'Line above the form', 'type' => 'textarea', 'max' => 300, 'default' => "Tell us a little about you and we'll bring in the right person from our team."],
+        'prechat_phone'      => ['group' => 'Form before the chat', 'label' => 'Phone number', 'default' => 'optional'] + $sel(['required' => 'Required', 'optional' => 'Optional', 'hidden' => 'Don\'t ask']),
+        'prechat_topic'      => ['group' => 'Form before the chat', 'label' => 'Speciality / department', 'default' => 'optional'] + $sel(['required' => 'Required', 'optional' => 'Optional', 'hidden' => 'Don\'t ask']),
+        'prechat_topic_label'=> ['group' => 'Form before the chat', 'label' => 'Name of that field', 'type' => 'text', 'max' => 40, 'default' => 'Speciality'],
+        'prechat_topics'     => ['group' => 'Form before the chat', 'label' => 'Choices (one per line)', 'type' => 'textarea', 'max' => 1500, 'default' => "General question\nPricing\nSupport", 'help' => 'Shown as a drop-down list.'],
+        'prechat_button'     => ['group' => 'Form before the chat', 'label' => 'Button text', 'type' => 'text', 'max' => 40, 'default' => 'Start chat'],
+        'prechat_connecting' => ['group' => 'Form before the chat', 'label' => 'Message after the form is sent', 'type' => 'textarea', 'max' => 300, 'default' => "Thanks, {name}! We're bringing in the right person for you — please stay with us, it only takes a moment.", 'help' => '{name} is replaced by the visitor\'s first name.'],
+
         // ---- Behaviour
         'ask_details'      => ['group' => 'Behaviour', 'label' => 'Ask visitor details', 'default' => 'optional', 'col' => true] + $sel(['off' => 'Off', 'optional' => 'Optional (after first message)', 'required' => 'Required (before first message)']),
         'sound'            => ['group' => 'Behaviour', 'label' => 'Play a sound for agent replies', 'default' => 'on'] + $sel(['on' => 'On', 'off' => 'Off']),

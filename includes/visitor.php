@@ -373,13 +373,42 @@ function clean_visitor_info($raw): ?array
 }
 
 /** Save the journey (if sent) and note that the visitor is still around. */
-function touch_visitor(int $convId, ?array $info): void
+function touch_visitor(int $convId, ?array $info, ?bool $open = null): void
 {
+    // The open/closed state is written at once (it drives the light agents see); a plain
+    // "still here" at most every 20 s, to stay light on the database.
+    $set = 'visitor_seen_at = UTC_TIMESTAMP(), visitor_left_at = NULL' . ($open !== null ? ', widget_open = ' . ($open ? 1 : 0) : '');
     if ($info !== null) {
-        q('UPDATE conversations SET visitor_info = ?, visitor_seen_at = UTC_TIMESTAMP() WHERE id = ?', [json_encode($info, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES), $convId]);
+        q("UPDATE conversations SET visitor_info = ?, $set WHERE id = ?", [json_encode($info, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES), $convId]);
+    } elseif ($open !== null) {
+        q("UPDATE conversations SET $set WHERE id = ? AND (NOT (widget_open <=> ?) OR visitor_left_at IS NOT NULL OR visitor_seen_at IS NULL
+              OR visitor_seen_at < (UTC_TIMESTAMP() - INTERVAL 20 SECOND))", [$convId, $open ? 1 : 0]);
     } else {
-        q('UPDATE conversations SET visitor_seen_at = UTC_TIMESTAMP() WHERE id = ? AND (visitor_seen_at IS NULL OR visitor_seen_at < (UTC_TIMESTAMP() - INTERVAL 20 SECOND))', [$convId]);
+        q("UPDATE conversations SET $set WHERE id = ? AND (visitor_left_at IS NOT NULL OR visitor_seen_at IS NULL OR visitor_seen_at < (UTC_TIMESTAMP() - INTERVAL 20 SECOND))", [$convId]);
     }
+}
+
+/** The visitor closed the page (sent by the chat box as it goes). */
+function visitor_left(int $convId): void
+{
+    q('UPDATE conversations SET visitor_left_at = UTC_TIMESTAMP(), widget_open = 0 WHERE id = ?', [$convId]);
+}
+
+/**
+ * Where the visitor is right now, for the coloured light in the inbox:
+ *   chat  (green)  the chat box is open on their screen
+ *   site  (yellow) still on the website, chat box closed or the tab in the background
+ *   left  (red)    left the website (closed the page, or no sign of life for 75 s)
+ */
+const VISITOR_GONE_SECONDS = 75;
+function visitor_presence(array $c): string
+{
+    $seen = !empty($c['visitor_seen_at']) ? strtotime($c['visitor_seen_at'] . ' UTC') : 0;
+    $left = !empty($c['visitor_left_at']) ? strtotime($c['visitor_left_at'] . ' UTC') : 0;
+    if (!$seen || $seen < time() - VISITOR_GONE_SECONDS || ($left && $left >= $seen)) {
+        return 'left';
+    }
+    return (int)($c['widget_open'] ?? 0) === 1 ? 'chat' : 'site';
 }
 
 /* ------------------------------------------------------------------ */

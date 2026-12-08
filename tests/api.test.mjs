@@ -1266,3 +1266,88 @@ test('project page shows the Availability options and the working-hours editor',
   assert.match(r.text, /name="w\[hours_tz\]"/);
   assert.match(r.text, /Right now visitors see/);
 });
+
+/* ---------------- form before the chat + presence light ---------------- */
+test('form before the chat: required fields, chat created on submit, card for agents, nothing gets in without it', async () => {
+  const setTheme = (patch) => sql(E.cfg, `UPDATE projects SET theme_json = JSON_SET(COALESCE(theme_json,'{}'), ${Object.entries(patch).map(([k, v]) => `'$.${k}', '${v}'`).join(', ')}) WHERE id = ${E.pj.Alpha}`);
+  setTheme({ prechat: 'on', prechat_phone: 'required', prechat_topic: 'required', prechat_topics: 'Orthodontics\\nBilling', prechat_topic_label: 'Department' });
+  try {
+    const v = new Visitor(base, E.keys.Alpha, ORIGIN, '10.17.0.1');
+    const cfg = (await v.call('config')).json;
+    assert.equal(cfg.config.prechat, 'on');
+    assert.equal(cfg.config.prechat_topic_label, 'Department');
+
+    // A plain message can't start a chat while the form is on.
+    let r = await v.send('hello', { pass: cfg.pass });
+    assert.equal(r.status, 422); assert.equal(r.json.error, 'form_required');
+
+    // Every field checked on the server, with an answer per field.
+    r = await v.send('', { pass: cfg.pass, form: '1', name: '', email: 'nope', phone: '12', topic: 'Hacking' });
+    assert.equal(r.json.error, 'invalid_form');
+    assert.deepEqual(r.json.fields, { name: 'required', email: 'invalid', phone: 'invalid', topic: 'invalid' });
+    r = await v.send('', { pass: cfg.pass, form: '1', name: 'Mia Lopez', email: 'mia@example.test', phone: '', topic: '' });
+    assert.deepEqual(r.json.fields, { phone: 'required', topic: 'required' });
+
+    r = await v.send('', { pass: cfg.pass, form: '1', name: 'Mia Lopez', email: 'Mia@Example.test', phone: '+1 (555) 010-2030', topic: 'Billing', client_id: 'formclient01' });
+    assert.equal(r.json.ok, true, JSON.stringify(r.json));
+    assert.equal(r.json.message.kind, 'form');
+    const cid = +one(E.cfg, `SELECT id FROM conversations WHERE visitor_token = '${v.token}'`).id;
+    const row = one(E.cfg, `SELECT visitor_name, visitor_email, visitor_phone, visitor_topic, widget_open FROM conversations WHERE id = ${cid}`);
+    assert.deepEqual(row, { visitor_name: 'Mia Lopez', visitor_email: 'mia@example.test', visitor_phone: '+1 (555) 010-2030', visitor_topic: 'Billing', widget_open: 1 });
+
+    // The visitor sees it again after a reload; the team sees a card, the phone, the topic, the green light.
+    const p = await v.poll();
+    assert.equal(p.json.messages[0].kind, 'form');
+    assert.match(p.json.messages[0].body, /^Name: Mia Lopez\nEmail: mia@example.test\nPhone: \+1 \(555\) 010-2030\nDepartment: Billing$/);
+    const d = await admin.api('messages', { conversation_id: cid });
+    assert.equal(d.json.messages[0].kind, 'form');
+    assert.equal(d.json.conversation.visitor_phone, '+1 (555) 010-2030');
+    assert.equal(d.json.conversation.topic, 'Billing');
+    assert.equal(d.json.conversation.topic_label, 'Department');
+    const list = await admin.api('conversations', { status: 'all' });
+    const item = list.json.conversations.find(c => c.id === cid);
+    assert.equal(item.topic, 'Billing');
+    assert.match(item.preview, /form/i);
+
+    // Once in the chat, ordinary messages flow.
+    r = await v.send('Do you take my insurance?');
+    assert.equal(r.json.ok, true);
+    // Optional / hidden fields.
+    setTheme({ prechat_phone: 'hidden', prechat_topic: 'optional' });
+    const w = new Visitor(base, E.keys.Alpha, ORIGIN, '10.17.0.2');
+    r = await w.send('', { form: '1', name: 'Noor', email: 'noor@example.test', phone: '555 123 4567', topic: '' });
+    assert.equal(r.json.ok, true);
+    assert.equal(one(E.cfg, `SELECT visitor_phone FROM conversations WHERE visitor_token = '${w.token}'`).visitor_phone, null, 'a hidden field is never stored');
+
+    // Export carries phone and topic.
+    const csv = await admin.req(`/admin/export.php?format=csv&ids=${cid}`);
+    assert.match(csv.text, /"Visitor phone",Speciality/);
+    assert.match(csv.text, /\+1 \(555\) 010-2030/);
+  } finally {
+    setTheme({ prechat: 'off' });
+  }
+});
+
+test('presence light: green with the chat open, yellow when closed, red after leaving', async () => {
+  const v = new Visitor(base, E.keys.Alpha, ORIGIN, '10.17.0.3');
+  await v.send('hi there');
+  const cid = +one(E.cfg, `SELECT id FROM conversations WHERE visitor_token = '${v.token}'`).id;
+  const pres = async () => (await admin.api('messages', { conversation_id: cid })).json.conversation.presence;
+  const listPres = async () => (await admin.api('conversations', { status: 'all' })).json.conversations.find(c => c.id === cid).presence;
+  assert.equal(await pres(), 'chat', 'sending means the chat box is open');
+  await v.poll({ open: '0' });
+  assert.equal(await pres(), 'site');
+  assert.equal(await listPres(), 'site');
+  await v.poll({ open: '1' });
+  assert.equal(await pres(), 'chat');
+  // Leaving the page: the beacon marks them gone at once...
+  await v.call('track', { token: v.token, left: '1' });
+  assert.equal(await pres(), 'left');
+  assert.equal(await listPres(), 'left');
+  // ...and the next page of the site brings them back.
+  await v.poll({ open: '0' });
+  assert.equal(await pres(), 'site');
+  // No check-in for a while: gone.
+  sql(E.cfg, `UPDATE conversations SET visitor_seen_at = UTC_TIMESTAMP() - INTERVAL 5 MINUTE WHERE id = ${cid}`);
+  assert.equal(await pres(), 'left');
+});

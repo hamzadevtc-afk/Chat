@@ -91,7 +91,7 @@ try {
             if (!$conv) {
                 json_err('not_found', 404);
             }
-            touch_visitor((int)$conv['id'], clean_visitor_info($in['info'] ?? null));
+            touch_visitor((int)$conv['id'], clean_visitor_info($in['info'] ?? null), isset($in['open']) ? $in['open'] === '1' : null);
             $after = max(0, (int)($in['after_id'] ?? 0));
             [$msgs, $more] = load_messages((int)$conv['id'], $after, 0, $settings);
             if (!empty($in['seen'])) {
@@ -136,7 +136,14 @@ try {
             if (!$conv) {
                 json_err('not_found', 404);
             }
-            touch_visitor((int)$conv['id'], clean_visitor_info($in['info'] ?? null));
+            if (($in['left'] ?? '') === '1') {
+                if ($info = clean_visitor_info($in['info'] ?? null)) {
+                    touch_visitor((int)$conv['id'], $info);
+                }
+                visitor_left((int)$conv['id']);
+            } else {
+                touch_visitor((int)$conv['id'], clean_visitor_info($in['info'] ?? null), isset($in['open']) ? $in['open'] === '1' : null);
+            }
             json_ok();
     }
 } catch (Throwable $ex) {
@@ -174,7 +181,7 @@ function visitor_details(array $in): array
  */
 function load_messages(int $convId, int $afterId, int $beforeId, array $settings): array
 {
-    $sql = 'SELECT m.id, m.sender, m.body, m.client_id, m.created_at, u.name AS agent_name
+    $sql = 'SELECT m.id, m.sender, m.body, m.client_id, m.kind, m.created_at, u.name AS agent_name
             FROM messages m LEFT JOIN users u ON u.id = m.user_id
             WHERE m.conversation_id = ? AND m.sender IN (\'visitor\', \'agent\')'; // never internal/system rows
     $more = false;
@@ -193,13 +200,14 @@ function load_messages(int $convId, int $afterId, int $beforeId, array $settings
         'name'       => $r['sender'] === 'agent' ? visible_agent_name($settings, $r['agent_name']) : null,
         'body'       => $r['body'],
         'client_id'  => $r['sender'] === 'visitor' ? $r['client_id'] : null,
+        'kind'       => $r['kind'] ?: null,
         'created_at' => iso($r['created_at']),
     ], $rows), $more];
 }
 
 function visitor_message_out(array $m): array
 {
-    return ['id' => (int)$m['id'], 'sender' => 'visitor', 'name' => null, 'body' => $m['body'], 'client_id' => $m['client_id'], 'created_at' => iso($m['created_at'])];
+    return ['id' => (int)$m['id'], 'sender' => 'visitor', 'name' => null, 'body' => $m['body'], 'client_id' => $m['client_id'], 'kind' => $m['kind'] ?? null, 'created_at' => iso($m['created_at'])];
 }
 
 function action_send(array $project, array $settings): never
@@ -207,7 +215,9 @@ function action_send(array $project, array $settings): never
     $pid = (int)$project['id'];
     $in = $_POST;
 
-    $body = clean_text($in['body'] ?? '');
+    // The form before the chat: its answers become the first message (a "form" card).
+    $form = ($in['form'] ?? '') === '1' ? prechat_values($in, $settings) : null;
+    $body = $form ? prechat_body($form, $settings) : clean_text($in['body'] ?? '');
     if ($body === '') {
         json_err('empty_message', 422);
     }
@@ -218,7 +228,7 @@ function action_send(array $project, array $settings): never
     if (trim((string)($in['hp'] ?? '')) !== '') {
         json_err('rejected', 422);
     }
-    [$name, $email] = visitor_details($in);
+    [$name, $email] = $form ? [$form['name'], $form['email']] : visitor_details($in);
     if ($email && blocked_reason('', $email) !== null) {
         json_err('blocked', 403);
     }
@@ -314,7 +324,11 @@ function action_send(array $project, array $settings): never
                 $pdo->rollBack();
                 json_err('rate_limited', 429);
             }
-            if ($settings['ask_details'] === 'required' && (!$name || !$email)) {
+            if ($settings['prechat'] === 'on' && !$form) {
+                $pdo->rollBack();
+                json_err('form_required', 422); // the chat box shows the form; nothing gets in without it
+            }
+            if ($settings['prechat'] !== 'on' && $settings['ask_details'] === 'required' && (!$name || !$email)) {
                 $pdo->rollBack();
                 json_err('details_required', 422);
             }
@@ -323,9 +337,9 @@ function action_send(array $project, array $settings): never
                 json_err('email_required', 422);
             }
             $token = random_hex(32);
-            q('INSERT INTO conversations (project_id, visitor_token, visitor_name, visitor_email, page_url, referrer, ip_address, ip_bucket, user_agent, status, last_message_at, created_at, trust_json)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, \'open\', UTC_TIMESTAMP(), UTC_TIMESTAMP(), ?)',
-                [$pid, $token, $name, $email, $pageUrl, $referrer, $ip, $bucket, $ua, $trust]);
+            q('INSERT INTO conversations (project_id, visitor_token, visitor_name, visitor_email, visitor_phone, visitor_topic, widget_open, page_url, referrer, ip_address, ip_bucket, user_agent, status, last_message_at, created_at, trust_json)
+               VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, \'open\', UTC_TIMESTAMP(), UTC_TIMESTAMP(), ?)',
+                [$pid, $token, $name, $email, $form['phone'] ?? null, $form['topic'] ?? null, $pageUrl, $referrer, $ip, $bucket, $ua, $trust]);
             $convId = (int)$pdo->lastInsertId();
         } else {
             $convId = (int)$conv['id'];
@@ -348,7 +362,10 @@ function action_send(array $project, array $settings): never
                 [$name, $email, $pageUrl, $ip, $ua, $convId]);
         }
 
-        q("INSERT INTO messages (conversation_id, sender, body, client_id, created_at) VALUES (?, 'visitor', ?, ?, UTC_TIMESTAMP())", [$convId, $body, $clientId]);
+        if ($form && $conv) {
+            q('UPDATE conversations SET visitor_phone = COALESCE(?, visitor_phone), visitor_topic = COALESCE(?, visitor_topic) WHERE id = ?', [$form['phone'], $form['topic'], $convId]);
+        }
+        q("INSERT INTO messages (conversation_id, sender, body, client_id, kind, created_at) VALUES (?, 'visitor', ?, ?, ?, UTC_TIMESTAMP())", [$convId, $body, $clientId, $form ? 'form' : null]);
         $msgId = (int)$pdo->lastInsertId();
         q('UPDATE conversations SET unread_for_agent = LEAST(unread_for_agent + 1, 65000), last_message_at = UTC_TIMESTAMP(),
                 updated_at = UTC_TIMESTAMP(), last_visitor_message_id = ? WHERE id = ?', [$msgId, $convId]);
@@ -372,10 +389,77 @@ function action_send(array $project, array $settings): never
         throw $ex;
     }
 
-    touch_visitor($convId, clean_visitor_info($in['info'] ?? null));
+    touch_visitor($convId, clean_visitor_info($in['info'] ?? null), true);
     // After the visitor already has the answer: ring the team's phones, look up the IP.
     after_response(fn() => push_visitor_message($convId, $msgId));
     after_response(fn() => refresh_ip_info($convId));
     $m = q('SELECT * FROM messages WHERE id = ?', [$msgId])->fetch();
     json_ok(['token' => $token, 'online' => $online, 'message' => visitor_message_out($m)]);
+}
+
+/* ---------- form before the chat ---------- */
+
+/** The project's choices for the speciality list. */
+function prechat_topics(array $settings): array
+{
+    $out = [];
+    foreach (preg_split('/\R/', (string)$settings['prechat_topics']) as $t) {
+        $t = clean_line($t, 100);
+        if ($t !== '' && !in_array($t, $out, true)) {
+            $out[] = $t;
+        }
+    }
+    return array_slice($out, 0, 50);
+}
+
+/** Checked answers of the form: name, email, phone, topic. Stops with field_errors on a problem. */
+function prechat_values(array $in, array $settings): array
+{
+    $errors = [];
+    $name = clean_line($in['name'] ?? '', 100);
+    $email = strtolower(trim((string)($in['email'] ?? '')));
+    $phone = trim(preg_replace('/\s+/', ' ', (string)($in['phone'] ?? '')) ?? '');
+    $topic = clean_line($in['topic'] ?? '', 100);
+    if ($name === '') {
+        $errors['name'] = 'required';
+    }
+    if ($email === '') {
+        $errors['email'] = 'required';
+    } elseif (!valid_email($email)) {
+        $errors['email'] = 'invalid';
+    }
+    $phoneMode = $settings['prechat_phone'];
+    if ($phoneMode === 'hidden') {
+        $phone = '';
+    } elseif ($phone === '' && $phoneMode === 'required') {
+        $errors['phone'] = 'required';
+    } elseif ($phone !== '' && (!preg_match('/^\+?[0-9 ()\-.]{6,25}$/', $phone) || strlen(preg_replace('/\D/', '', $phone)) < 6)) {
+        $errors['phone'] = 'invalid';
+    }
+    $topicMode = $settings['prechat_topic'];
+    $topics = prechat_topics($settings);
+    if ($topicMode === 'hidden' || !$topics) {
+        $topic = '';
+    } elseif ($topic === '' && $topicMode === 'required') {
+        $errors['topic'] = 'required';
+    } elseif ($topic !== '' && !in_array($topic, $topics, true)) {
+        $errors['topic'] = 'invalid';
+    }
+    if ($errors) {
+        json_out(['ok' => false, 'error' => 'invalid_form', 'fields' => $errors], 422);
+    }
+    return ['name' => $name, 'email' => $email, 'phone' => $phone !== '' ? $phone : null, 'topic' => $topic !== '' ? $topic : null];
+}
+
+/** The form as a readable message (what agents see in the inbox, exports and notifications). */
+function prechat_body(array $f, array $settings): string
+{
+    $lines = ['Name: ' . $f['name'], 'Email: ' . $f['email']];
+    if ($f['phone']) {
+        $lines[] = 'Phone: ' . $f['phone'];
+    }
+    if ($f['topic']) {
+        $lines[] = ($settings['prechat_topic_label'] ?: 'Speciality') . ': ' . $f['topic'];
+    }
+    return implode("\n", $lines);
 }

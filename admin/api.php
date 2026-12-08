@@ -60,7 +60,7 @@ session_write_close(); // don't block parallel requests
  */
 function conversation_for(array $u, int $cid, bool $allowDeleted = false, bool $lock = false): array
 {
-    $c = q('SELECT c.*, p.name AS project_name, p.brand_color
+    $c = q('SELECT c.*, p.name AS project_name, p.brand_color, p.theme_json AS project_theme
             FROM conversations c JOIN projects p ON p.id = c.project_id WHERE c.id = ?' . ($lock ? ' FOR UPDATE' : ''), [$cid])->fetch();
     if (!$c || !can_access_project($u, (int)$c['project_id'])) {
         json_err('not_found', 404);
@@ -80,6 +80,7 @@ function agent_message_out(array $m): array
         'name'       => $m['agent_name'] ?? null,
         'body'       => $m['body'],
         'client_id'  => $m['client_id'] ?? null,
+        'kind'       => $m['kind'] ?? null,
         'created_at' => iso($m['created_at']),
     ];
 }
@@ -102,6 +103,10 @@ function conversation_out(array $c, array $u): array
         'brand_color'      => $c['brand_color'],
         'visitor_name'     => $c['visitor_name'],
         'visitor_email'    => $c['visitor_email'],
+        'visitor_phone'    => $c['visitor_phone'] ?? null,
+        'topic'            => $c['visitor_topic'] ?? null,
+        'topic_label'      => topic_label($c['project_theme'] ?? null),
+        'presence'         => visitor_presence($c),
         'page_url'         => $c['page_url'],
         'referrer'         => $c['referrer'],
         'ip_address'       => $c['ip_address'],
@@ -282,7 +287,8 @@ try {
             $rows = q('SELECT c.id, c.project_id, c.visitor_name, c.visitor_email, c.status, c.unread_for_agent, c.last_message_at,
                               c.assigned_user_id, c.deleted_at, c.deleted_by, ua.name AS assigned_to, ud.name AS deleted_by_name,
                               p.name AS project_name, p.brand_color,
-                              lm.body AS preview, lm.sender AS preview_sender
+                              c.visitor_topic, c.visitor_seen_at, c.widget_open, c.visitor_left_at,
+                              lm.body AS preview, lm.sender AS preview_sender, lm.kind AS preview_kind
                        FROM conversations c
                        JOIN projects p ON p.id = c.project_id
                        LEFT JOIN users ua ON ua.id = c.assigned_user_id
@@ -305,7 +311,9 @@ try {
                     'visitor_email'   => $r['visitor_email'],
                     'status'          => $r['status'],
                     'unread'          => (int)$r['unread_for_agent'],
-                    'preview'         => mb_substr((string)$r['preview'], 0, 140),
+                    'preview'         => $r['preview_kind'] === 'form' ? 'Filled in the form' . ($r['visitor_topic'] ? ' · ' . $r['visitor_topic'] : '') : mb_substr((string)$r['preview'], 0, 140),
+                    'topic'           => $r['visitor_topic'],
+                    'presence'        => visitor_presence($r),
                     'preview_sender'  => $r['preview_sender'],
                     'last_message_at' => iso($r['last_message_at']),
                     'assigned_user_id'=> $r['assigned_user_id'] !== null ? (int)$r['assigned_user_id'] : null,
@@ -341,7 +349,7 @@ try {
             $after = max(0, (int)($in['after_id'] ?? 0));
             $afterEvent = max(0, (int)($in['after_event'] ?? 0));
             $before = max(0, (int)($in['before_id'] ?? 0));
-            $sql = 'SELECT m.id, m.sender, m.user_id, m.body, m.client_id, m.created_at, us.name AS agent_name
+            $sql = 'SELECT m.id, m.sender, m.user_id, m.body, m.client_id, m.kind, m.created_at, us.name AS agent_name
                     FROM messages m LEFT JOIN users us ON us.id = m.user_id WHERE m.conversation_id = ?';
             $hasMoreBefore = false;
             $events = [];
@@ -891,4 +899,12 @@ try {
 } catch (Throwable $ex) {
     error_log('dashboard api: ' . $ex->getMessage() . ' @' . $ex->getFile() . ':' . $ex->getLine());
     json_err('server_error', 500);
+}
+
+/** The project's name for the speciality question ("Speciality", "Department"...). */
+function topic_label(?string $themeJson): string
+{
+    $t = json_decode((string)$themeJson, true);
+    $l = is_array($t) ? trim((string)($t['prechat_topic_label'] ?? '')) : '';
+    return $l !== '' ? $l : 'Speciality';
 }

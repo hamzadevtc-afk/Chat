@@ -162,6 +162,20 @@
     if (s < 86400) return Math.floor(s / 3600) + ' h ago';
     return fullTime(iso);
   }
+  /* Where the visitor is now: green = chat box open, yellow = on the site with the chat closed, red = left. */
+  var PRES = {
+    chat: ['In the chat', 'Has the chat box open right now'],
+    site: ['On the website', 'On your website, chat box closed or tab in the background'],
+    left: ['Left', 'Has left the website']
+  };
+  function presDot(i, p, lastAt, always) {
+    // Red only for chats from the last day; older chats get no light, so the list stays calm.
+    var show = !!PRES[p] && (always || p !== 'left' || (lastAt && Date.now() - new Date(lastAt) < 864e5));
+    i.className = 'pres' + (show ? ' ' + p : '');
+    i.hidden = !show;
+    i.title = show ? PRES[p][1] : '';
+    if (show) i.setAttribute('aria-label', PRES[p][0]); else i.removeAttribute('aria-label');
+  }
   function flag(cc) {
     if (!/^[A-Z]{2}$/.test(cc || '')) return '';
     return String.fromCodePoint(0x1F1E6 + cc.charCodeAt(0) - 65, 0x1F1E6 + cc.charCodeAt(1) - 65);
@@ -1323,6 +1337,7 @@
       row.dataset.id = id;
       icon('check', el('span', 'ci-check', null, row));
       var top = el('div', 'ci-top', null, row);
+      row._pres = el('i', 'pres', null, top);
       row._name = el('span', 'ci-name', '', top);
       row._time = el('span', 'ci-time', '', top);
       var bot = el('div', 'ci-bot', null, row);
@@ -1342,6 +1357,7 @@
       row.classList.toggle('active', c.id === S.conv);
       var name = c.visitor_name || 'Visitor #' + c.id;
       setText(row._name, name);
+      presDot(row._pres, S.status === 'trash' ? '' : c.presence, c.last_message_at);
       var when = S.status === 'trash' ? c.deleted_at : c.last_message_at;
       setText(row._time, timeAgo(when));
       row._time.title = fullTime(when);
@@ -1362,7 +1378,7 @@
           vw.appendChild(document.createTextNode(c.viewers.map(function (v) { return v.name; }).join(', ') + (c.viewers.some(function (v) { return v.typing; }) ? ' typing…' : '')));
         }
       }
-      row.setAttribute('aria-label', name + (unread ? ', ' + c.unread + ' unread' : '') + ', ' + (c.preview || ''));
+      row.setAttribute('aria-label', name + (row._pres.title ? ', ' + row._pres.title : '') + (unread ? ', ' + c.unread + ' unread' : '') + ', ' + (c.preview || ''));
     }
 
     /* ----------------------- conversation view ----------------------- */
@@ -1483,6 +1499,9 @@
       icon(c.deleted_at ? 'trash' : c.status === 'open' ? 'message' : 'lock', stp);
       stp.appendChild(document.createTextNode(c.deleted_at ? 'In trash' : c.status));
       if (c.visitor_email) el('span', '', c.visitor_email, V.sub);
+      if (c.visitor_phone) { var ph = el('a', 'hd-tel', c.visitor_phone, V.sub); ph.href = 'tel:' + c.visitor_phone.replace(/[^\d+]/g, ''); ph.title = 'Call ' + c.visitor_phone; }
+      if (c.topic) el('span', 'pill xs topic', c.topic, V.sub).title = 'Chose this in the form';
+      if (!c.deleted_at) { var hp = el('span', 'hd-pres', null, V.sub); presDot(el('i', 'pres', null, hp), c.presence, null, true); el('span', '', PRES[c.presence] ? PRES[c.presence][0] : '', hp); hp.title = PRES[c.presence] ? PRES[c.presence][1] : ''; }
 
       V.actions.textContent = '';
       if (c.deleted_at) {
@@ -1541,7 +1560,7 @@
     function renderInfo(c) {
       var v = c.visitor || {}, info = v.info || null, ip = v.ip || null, tr = c.trust || { level: 'ok', reasons: [] };
       // The panel is redrawn on every poll only when something in it changed; scroll and open sections stay.
-      var sig = JSON.stringify([c.id, c.visitor_name, c.visitor_email, c.status, v, tr, Math.floor(Date.now() / 30000)]);
+      var sig = JSON.stringify([c.id, c.visitor_name, c.visitor_email, c.visitor_phone, c.topic, c.presence, c.status, v, tr, Math.floor(Date.now() / 30000)]);
       if (sig === infoSig && V.info.firstChild) return;
       infoSig = sig;
       var keepScroll = V.info.scrollTop;
@@ -1556,9 +1575,12 @@
         var em = el('div', 'vp-sub', c.visitor_email, top);
         if (v.disposable) el('span', 'tag warn', 'throwaway email', em);
       }
-      var live = el('div', 'vp-live' + (v.online ? ' on' : ''), null, top);
+      if (c.visitor_phone) { var tel = el('a', 'vp-sub vp-tel', c.visitor_phone, top); tel.href = 'tel:' + c.visitor_phone.replace(/[^\d+]/g, ''); }
+      if (c.topic) el('div', 'vp-sub', (c.topic_label || 'Speciality') + ': ' + c.topic, top);
+      var pr = PRES[c.presence] || PRES.left;
+      var live = el('div', 'vp-live ' + (c.presence || 'left'), null, top);
       el('i', '', null, live);
-      el('span', '', v.online ? 'On the website now' : v.seen_at ? 'Last seen ' + ago(v.seen_at) : 'Not seen since the chat started', live);
+      el('span', '', c.presence === 'left' ? (v.seen_at ? 'Left the website · last seen ' + ago(v.seen_at) : 'Not on the website') : pr[1], live);
 
       var LV = { ok: ['Looks like a real person', 'ok'], warn: ['Worth a second look', 'warn'], bad: ['Likely fake or a robot', 'bad'] }[tr.level] || ['', 'ok'];
       var vd = el('div', 'verdict ' + LV[1], null, V.info);
@@ -1771,11 +1793,29 @@
       var r = el('div', 'tm ' + cls + (cls === 'agent' && m.user_id && m.user_id !== ME.id ? ' other' : ''));
       r.dataset.mid = m.id;
       if (cls === 'system') { r.textContent = m.body + ' · ' + fullTime(m.created_at); return r; }
-      linkify(el('div', 'bubble', null, r), m.body);
+      if (m.form) formCard(el('div', 'bubble form-card', null, r), m.body);
+      else linkify(el('div', 'bubble', null, r), m.body);
       var meta = el('div', 'meta', null, r);
       el('span', '', (cls === 'agent' ? (m.user_id === ME.id ? 'You' : (m.name || 'Agent')) + ' · ' : '') + clock(m.created_at), meta).title = fullTime(m.created_at);
       if (cls === 'agent') { r._status = el('span', '', null, meta); setSeen(r, m.id); }
       return r;
+    }
+    /* The form before the chat, as the visitor filled it in. */
+    function formCard(b, body) {
+      var hd = el('div', 'fc-hd', null, b);
+      icon('user', hd);
+      el('span', '', 'Filled in the form before the chat', hd);
+      var dl = el('dl', '', null, b);
+      String(body || '').split('\n').forEach(function (line) {
+        var i = line.indexOf(': ');
+        if (i < 0) return;
+        var k = line.slice(0, i), v = line.slice(i + 2);
+        el('dt', '', k, dl);
+        var dd = el('dd', '', null, dl);
+        if (k === 'Email') { var a = el('a', '', v, dd); a.href = 'mailto:' + v; }
+        else if (k === 'Phone') { var t = el('a', '', v, dd); t.href = 'tel:' + v.replace(/[^\d+]/g, ''); }
+        else dd.textContent = v;
+      });
     }
     function setSeen(node, id) {
       if (!node._status || !S.data) return;
@@ -1834,7 +1874,7 @@
       return added;
     }
     function toItems(j) {
-      return (j.messages || []).map(function (m) { m.kind = 'msg'; return m; })
+      return (j.messages || []).map(function (m) { m.form = m.kind === 'form'; m.kind = 'msg'; return m; })
         .concat((j.events || []).map(function (e) { e.kind = 'event'; return e; }))
         .sort(sortItems);
     }

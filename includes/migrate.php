@@ -8,7 +8,7 @@
  */
 declare(strict_types=1);
 
-const SCHEMA_VERSION = 8;
+const SCHEMA_VERSION = 9;
 
 /**
  * Called on every request: one primary-key lookup. (No file cache: a cached
@@ -97,6 +97,10 @@ function migrate(): void
         if ($v < 8) {
             migrate_v8();
             q("INSERT INTO settings (name, value) VALUES ('schema_version', '8') ON DUPLICATE KEY UPDATE value = '8'");
+        }
+        if ($v < 9) {
+            migrate_v9();
+            q("INSERT INTO settings (name, value) VALUES ('schema_version', '9') ON DUPLICATE KEY UPDATE value = '9'");
         }
     } finally {
         $pdo->query("SELECT RELEASE_LOCK('lc_migrate')");
@@ -341,4 +345,19 @@ function migrate_v8(): void
         KEY idx_user (user_id),
         FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
+}
+
+/**
+ * v9: form before the chat (phone, speciality, the form message itself) and whether the
+ * visitor has the chat box open / has left the website.
+ */
+function migrate_v9(): void
+{
+    if (!column_exists('conversations', 'visitor_phone')) {
+        db()->exec('ALTER TABLE conversations ADD COLUMN visitor_phone VARCHAR(40) NULL, ADD COLUMN visitor_topic VARCHAR(100) NULL,
+                    ADD COLUMN widget_open TINYINT(1) NULL, ADD COLUMN visitor_left_at DATETIME NULL');
+    }
+    if (!column_exists('messages', 'kind')) {
+        db()->exec('ALTER TABLE messages ADD COLUMN kind VARCHAR(16) NULL');
+    }
 }
