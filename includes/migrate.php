@@ -8,7 +8,7 @@
  */
 declare(strict_types=1);
 
-const SCHEMA_VERSION = 10;
+const SCHEMA_VERSION = 11;
 
 /**
  * Called on every request: one primary-key lookup. (No file cache: a cached
@@ -105,6 +105,10 @@ function migrate(): void
         if ($v < 10) {
             migrate_v10();
             q("INSERT INTO settings (name, value) VALUES ('schema_version', '10') ON DUPLICATE KEY UPDATE value = '10'");
+        }
+        if ($v < 11) {
+            migrate_v11();
+            q("INSERT INTO settings (name, value) VALUES ('schema_version', '11') ON DUPLICATE KEY UPDATE value = '11'");
         }
     } finally {
         $pdo->query("SELECT RELEASE_LOCK('lc_migrate')");
@@ -400,4 +404,33 @@ function migrate_v10(): void
         KEY idx_bucket (ip_bucket, created_at),
         FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
+}
+
+/** v11: leads get their own table, so deleting a chat never loses its lead. */
+function migrate_v11(): void
+{
+    db()->exec("CREATE TABLE IF NOT EXISTS leads (
+        id              INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+        project_id      INT UNSIGNED NOT NULL,
+        conversation_id INT UNSIGNED NULL,
+        name            VARCHAR(100) NULL,
+        email           VARCHAR(190) NULL,
+        phone           VARCHAR(40) NULL,
+        topic           VARCHAR(100) NULL,
+        source          VARCHAR(190) NULL,
+        page_url        VARCHAR(1000) NULL,
+        location        VARCHAR(190) NULL,
+        created_at      DATETIME NOT NULL,
+        updated_at      DATETIME NOT NULL,
+        UNIQUE KEY uq_conv (conversation_id),
+        KEY idx_project (project_id, created_at),
+        FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE,
+        FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE SET NULL
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
+    // Every chat that already has details becomes a lead, including chats in the Trash.
+    $ids = q("SELECT id FROM conversations WHERE (visitor_email IS NOT NULL AND visitor_email <> '') OR (visitor_phone IS NOT NULL AND visitor_phone <> '') ORDER BY id")
+        ->fetchAll(PDO::FETCH_COLUMN);
+    foreach ($ids as $id) {
+        lead_sync((int)$id);
+    }
 }

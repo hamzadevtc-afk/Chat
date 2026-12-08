@@ -3,7 +3,8 @@
  * Leads: everyone who left their details in one project's chat box (the form before the chat,
  * or name / email given later), as a sheet you can search, filter by date and download.
  *   GET project=<id>  q=<search>  from=YYYY-MM-DD  to=YYYY-MM-DD  p=<page>  format=csv
- * Chats moved to the Trash are left out.
+ * Leads have their own table (includes/leads.php): they stay when their chat is moved to the
+ * Trash or deleted forever.
  */
 declare(strict_types=1);
 require __DIR__ . '/../includes/bootstrap.php';
@@ -39,50 +40,37 @@ $to = preg_match('/^\d{4}-\d{2}-\d{2}$/', (string)($_GET['to'] ?? '')) ? (string
 $csv = ($_GET['format'] ?? '') === 'csv';
 $page = max(1, (int)($_GET['p'] ?? 1));
 
-$where = ['c.project_id = ?', 'c.deleted_at IS NULL', "(c.visitor_email IS NOT NULL AND c.visitor_email <> '' OR c.visitor_phone IS NOT NULL AND c.visitor_phone <> '')"];
+$where = ['l.project_id = ?'];
 $args = [$pid];
 if ($search !== '') {
-    $where[] = '(c.visitor_name LIKE ? OR c.visitor_email LIKE ? OR c.visitor_phone LIKE ? OR c.visitor_topic LIKE ?)';
+    $where[] = '(l.name LIKE ? OR l.email LIKE ? OR l.phone LIKE ? OR l.topic LIKE ?)';
     $like = '%' . addcslashes($search, '%_\\') . '%';
     array_push($args, $like, $like, $like, $like);
 }
 // Dates are days in the project's time zone.
 $utc = fn(string $d, string $t) => (new DateTime($d . ' ' . $t, $tz))->setTimezone(new DateTimeZone('UTC'))->format('Y-m-d H:i:s');
 if ($from !== '') {
-    $where[] = 'c.created_at >= ?';
+    $where[] = 'l.created_at >= ?';
     $args[] = $utc($from, '00:00:00');
 }
 if ($to !== '') {
-    $where[] = 'c.created_at <= ?';
+    $where[] = 'l.created_at <= ?';
     $args[] = $utc($to, '23:59:59');
 }
 $sqlWhere = implode(' AND ', $where);
-$total = $pid ? (int)q("SELECT COUNT(*) FROM conversations c WHERE $sqlWhere", $args)->fetchColumn() : 0;
+$total = $pid ? (int)q("SELECT COUNT(*) FROM leads l WHERE $sqlWhere", $args)->fetchColumn() : 0;
 $limit = $csv ? 20000 : LEADS_PAGE;
 $offset = $csv ? 0 : ($page - 1) * LEADS_PAGE;
-$rows = $pid ? q("SELECT c.id, c.created_at, c.visitor_name, c.visitor_email, c.visitor_phone, c.visitor_topic, c.page_url, c.referrer,
-                         c.ip_info, c.visitor_info, c.status, au.name AS assigned_name
-                  FROM conversations c LEFT JOIN users au ON au.id = c.assigned_user_id
-                  WHERE $sqlWhere ORDER BY c.created_at DESC, c.id DESC LIMIT $limit OFFSET $offset", $args)->fetchAll() : [];
+// The chat, while it still exists: 'open' / 'closed', 'trash' when it is in the Trash, 'deleted' once it is gone.
+$rows = $pid ? q("SELECT l.*, c.id AS conv_id, c.status AS conv_status, c.deleted_at, au.name AS assigned_name
+                  FROM leads l
+                  LEFT JOIN conversations c ON c.id = l.conversation_id
+                  LEFT JOIN users au ON au.id = c.assigned_user_id
+                  WHERE $sqlWhere ORDER BY l.created_at DESC, l.id DESC LIMIT $limit OFFSET $offset", $args)->fetchAll() : [];
+$chatState = fn(array $r): string => !$r['conv_id'] ? 'deleted' : ($r['deleted_at'] !== null ? 'trash' : (string)$r['conv_status']);
+$chatText = fn(array $r): string => ['open' => 'Open', 'closed' => 'Closed', 'trash' => 'In Trash', 'deleted' => 'Chat deleted'][$chatState($r)] ?? '';
 
 $when = fn(string $t) => (new DateTime($t, new DateTimeZone('UTC')))->setTimezone($tz)->format('Y-m-d H:i');
-$country = function (array $r): string {
-    $i = json_decode((string)$r['ip_info'], true);
-    return is_array($i) ? trim(implode(', ', array_filter([$i['city'] ?? '', $i['country'] ?? '']))) : '';
-};
-$source = function (array $r): string {
-    $i = json_decode((string)$r['visitor_info'], true);
-    $s = is_array($i) ? ($i['session'] ?? []) : [];
-    if (!empty($s['utm']['source'])) {
-        return $s['utm']['source'] . (!empty($s['utm']['medium']) ? ' (' . $s['utm']['medium'] . ')' : '');
-    }
-    $ref = (string)($s['ref'] ?? '') ?: (string)$r['referrer'];
-    $host = $ref !== '' ? (string)parse_url($ref, PHP_URL_HOST) : '';
-    if ($host === '' || ($r['page_url'] && $host === parse_url((string)$r['page_url'], PHP_URL_HOST))) {
-        return 'Direct';
-    }
-    return preg_replace('/^www\./', '', $host);
-};
 $pagePath = function (?string $u): string {
     if (!$u) {
         return '';
@@ -102,10 +90,11 @@ if ($csv) {
     header('X-Content-Type-Options: nosniff');
     $out = fopen('php://output', 'w');
     fwrite($out, "\xEF\xBB\xBF");
-    fputcsv($out, ['Date (' . $tz->getName() . ')', 'Name', 'Email', 'Phone', $topicLabel, 'Came from', 'Page', 'Location', 'Status', 'Assigned to', 'Chat']);
+    fputcsv($out, ['Date (' . $tz->getName() . ')', 'Name', 'Email', 'Phone', $topicLabel, 'Came from', 'Page', 'Location', 'Chat status', 'Assigned to', 'Chat']);
     foreach ($rows as $r) {
-        fputcsv($out, array_map($cell, [$when($r['created_at']), (string)$r['visitor_name'], (string)$r['visitor_email'], (string)$r['visitor_phone'],
-            (string)$r['visitor_topic'], $source($r), (string)$r['page_url'], $country($r), $r['status'], (string)$r['assigned_name'], '#' . $r['id']]));
+        fputcsv($out, array_map($cell, [$when($r['created_at']), (string)$r['name'], (string)$r['email'], (string)$r['phone'],
+            (string)$r['topic'], (string)$r['source'], (string)$r['page_url'], (string)$r['location'], $chatText($r), (string)$r['assigned_name'],
+            $r['conv_id'] ? '#' . $r['conv_id'] : '']));
     }
     fclose($out);
     audit($u, 'export_leads', 'project:' . $pid, count($rows) . ' leads');
@@ -161,15 +150,18 @@ layout_start('Leads', 'leads', $u, 'page-leads');
       <?php foreach ($rows as $r): ?>
         <tr>
           <td class="nowrap"><?= e($when($r['created_at'])) ?></td>
-          <td><strong><?= e((string)$r['visitor_name']) ?: '<span class="muted">—</span>' ?></strong></td>
-          <td><?= $r['visitor_email'] ? '<a href="mailto:' . e($r['visitor_email']) . '">' . e($r['visitor_email']) . '</a>' : '<span class="muted">—</span>' ?></td>
-          <td class="nowrap"><?= $r['visitor_phone'] ? '<a href="tel:' . e(preg_replace('/[^\d+]/', '', $r['visitor_phone'])) . '">' . e($r['visitor_phone']) . '</a>' : '<span class="muted">—</span>' ?></td>
-          <td><?= $r['visitor_topic'] ? '<span class="pill xs topic">' . e($r['visitor_topic']) . '</span>' : '<span class="muted">—</span>' ?></td>
-          <td><?= e($source($r)) ?></td>
+          <td><strong><?= e((string)$r['name']) ?: '<span class="muted">—</span>' ?></strong></td>
+          <td><?= $r['email'] ? '<a href="mailto:' . e($r['email']) . '">' . e($r['email']) . '</a>' : '<span class="muted">—</span>' ?></td>
+          <td class="nowrap"><?= $r['phone'] ? '<a href="tel:' . e(preg_replace('/[^\d+]/', '', $r['phone'])) . '">' . e($r['phone']) . '</a>' : '<span class="muted">—</span>' ?></td>
+          <td><?= $r['topic'] ? '<span class="pill xs topic">' . e($r['topic']) . '</span>' : '<span class="muted">—</span>' ?></td>
+          <td><?= e((string)$r['source']) ?: '<span class="muted">—</span>' ?></td>
           <td class="leads-page"><?= $r['page_url'] ? '<a href="' . e($r['page_url']) . '" target="_blank" rel="noopener noreferrer" title="' . e($r['page_url']) . '">' . e($pagePath($r['page_url'])) . '</a>' : '' ?></td>
-          <td><?= e($country($r)) ?: '<span class="muted">—</span>' ?></td>
-          <td class="nowrap"><a class="btn ghost sm" href="inbox.php?c=<?= (int)$r['id'] ?>"><?= icon('message') ?><span>Open</span></a>
-            <small class="muted d-block"><?= e($r['status'] === 'open' ? 'Open' : 'Closed') ?><?= $r['assigned_name'] ? ' · ' . e($r['assigned_name']) : '' ?></small></td>
+          <td><?= e((string)$r['location']) ?: '<span class="muted">—</span>' ?></td>
+          <td class="nowrap">
+            <?php $st = $chatState($r); if ($st === 'open' || $st === 'closed' || ($st === 'trash' && is_admin($u))): ?>
+              <a class="btn ghost sm" href="inbox.php?c=<?= (int)$r['conv_id'] ?>"><?= icon('message') ?><span>Open</span></a>
+            <?php endif; ?>
+            <small class="muted d-block"><?= e($chatText($r)) ?><?= $st !== 'deleted' && $r['assigned_name'] ? ' · ' . e($r['assigned_name']) : '' ?></small></td>
         </tr>
       <?php endforeach; ?>
       </tbody>

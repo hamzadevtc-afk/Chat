@@ -96,7 +96,7 @@ In the inbox list, the chat header and the visitor panel: **green** = their chat
 **Live visitors** in the menu shows everyone on the chosen project's website now (one project at a time), even people who never start a chat: a radar (rings = time on the site, flags = country) or a list, with the page they're reading, where they came from, device, new or returning. **Invite to chat** pops your message up in their chat box with your name; if they answer, the chat starts with your invite and is yours. Only people on the website right now are shown. Each chat box checks in about every 25 s (60 s in a background tab): one small database row per visitor, **deleted as soon as they leave** (a minute after their last page closes, or 2½ minutes without a check-in), so nothing piles up in the database.
 
 ## Leads
-**Leads** in the menu: one project at a time, everyone who left their details in its chat box (the form, or an email given later), newest first, with phone, speciality, where they came from, the page and their location. Search, pick dates, and **Download sheet (CSV)** for Excel / Google Sheets. Chats moved to the Trash are left out.
+**Leads** in the menu: one project at a time, everyone who left their details in its chat box (the form, or an email given later), newest first, with phone, speciality, where they came from, the page and their location. Search, pick dates, and **Download sheet (CSV)** for Excel / Google Sheets. **Leads are saved separately from chats:** moving a chat to the Trash, deleting it forever, Empty Trash or the Trash retention never removes its lead (the Chat column then says *In Trash* or *Chat deleted*). Only deleting the whole project removes its leads.
 
 ## Chat box pictures
 

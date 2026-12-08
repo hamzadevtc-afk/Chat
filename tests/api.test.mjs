@@ -26,7 +26,7 @@ after(() => {
 
 /* ---------------- install + schema ---------------- */
 test('installer ran migrations to the latest schema', () => {
-  assert.equal(one(E.cfg, "SELECT value FROM settings WHERE name='schema_version'").value, '10');
+  assert.equal(one(E.cfg, "SELECT value FROM settings WHERE name='schema_version'").value, '11');
   for (const t of ['conversation_events', 'conversation_viewers', 'audit_log']) {
     assert.equal(sql(E.cfg, `SHOW TABLES LIKE '${t}'`).length, 1, t);
   }
@@ -686,6 +686,8 @@ test('an existing v1 database upgrades itself on the first request, idempotently
   execFileSync('php', [join(ROOT, 'tests', 'sql.php'), '--schema-v1'], { env });
   sql(cfg, `INSERT INTO projects (name, public_key, header_title, welcome_message, away_message, created_at) VALUES ('Old', 'pk_dddddddddddddddddddddddd', 'h', 'w', 'a', UTC_TIMESTAMP())`);
   sql(cfg, `INSERT INTO conversations (project_id, visitor_token, status, last_message_at, created_at) VALUES (1, REPEAT('a',64), 'open', UTC_TIMESTAMP(), UTC_TIMESTAMP())`);
+  // A chat that already has an email (so the upgrade turns it into a lead).
+  sql(cfg, `INSERT INTO conversations (project_id, visitor_token, visitor_name, visitor_email, status, last_message_at, created_at) VALUES (1, REPEAT('b',64), 'Old Lead', 'old@lead.example', 'closed', UTC_TIMESTAMP(), UTC_TIMESTAMP())`);
   sql(cfg, `INSERT INTO messages (conversation_id, sender, body, created_at) VALUES (1, 'visitor', 'legacy hello', UTC_TIMESTAMP())`);
   // v1 put agent activity in the visible thread, with the agent's real name
   sql(cfg, `INSERT INTO messages (conversation_id, sender, body, created_at) VALUES (1, 'system', 'Chat closed by Old Agent', UTC_TIMESTAMP())`);
@@ -699,7 +701,8 @@ test('an existing v1 database upgrades itself on the first request, idempotently
     assert.equal(p.json.messages.length, 1, 'system line is no longer shown to the visitor');
     const ev = one(cfg, "SELECT type, actor_name FROM conversation_events WHERE conversation_id=1");
     assert.deepEqual([ev.type, ev.actor_name], ['closed', 'Old Agent']);
-    assert.equal(one(cfg, "SELECT value FROM settings WHERE name='schema_version'").value, '10');
+    assert.equal(one(cfg, "SELECT value FROM settings WHERE name='schema_version'").value, '11');
+    assert.equal(one(cfg, "SELECT COUNT(*) n FROM leads WHERE email = 'old@lead.example' AND name = 'Old Lead'").n, 1, 'existing chats with details become leads');
     assert.equal(+one(cfg, 'SELECT last_visitor_message_id x FROM conversations WHERE id=1').x, 1);
     // run the migration again from scratch: no errors, no duplicate indexes
     sql(cfg, "DELETE FROM settings WHERE name='schema_version'");
@@ -1473,7 +1476,7 @@ test('live visitors: one project at a time; never another team\'s', async () => 
   assert.doesNotMatch(page.text, /All my websites/);
 });
 
-test('leads sheet: per project, search, dates, CSV; other teams and trashed chats left out', async () => {
+test('leads sheet: per project, search, dates, CSV; other teams left out; leads stay when the chat is deleted', async () => {
   const v = new Visitor(base, E.keys.Alpha, ORIGIN, '10.20.0.1');
   sql(E.cfg, `UPDATE projects SET theme_json = JSON_SET(COALESCE(theme_json,'{}'), '$.prechat', 'on', '$.prechat_phone', 'optional') WHERE id = ${E.pj.Alpha}`);
   try {
@@ -1499,9 +1502,32 @@ test('leads sheet: per project, search, dates, CSV; other teams and trashed chat
   // Olly (Beta only) can't see Alpha's leads: he gets his own project instead.
   p = await olly.page(`/admin/leads.php?project=${E.pj.Alpha}`);
   assert.doesNotMatch(p.text, /Leah Lead/);
-  // Trashed chats are not leads.
-  sql(E.cfg, `UPDATE conversations SET deleted_at = UTC_TIMESTAMP() WHERE visitor_email = 'leah@lead.example'`);
+  // Leads are kept when their chat goes to the Trash...
+  const cid = +one(E.cfg, "SELECT id FROM conversations WHERE visitor_email = 'leah@lead.example'").id;
+  assert.equal((await admin.api('delete_conversation', { conversation_id: cid }, 'POST')).status, 200);
   p = await sam.page(`/admin/leads.php?project=${E.pj.Alpha}`);
-  assert.doesNotMatch(p.text, /Leah Lead/);
-  sql(E.cfg, `UPDATE conversations SET deleted_at = NULL WHERE visitor_email = 'leah@lead.example'`);
+  assert.match(p.text, /Leah Lead/);
+  assert.match(p.text, /In Trash/);
+  // ...and when it is deleted forever: the details stay, the chat link goes.
+  assert.equal((await admin.api('purge_conversation', { conversation_id: cid, confirm: 'DELETE' }, 'POST')).status, 200);
+  assert.equal(one(E.cfg, `SELECT COUNT(*) n FROM conversations WHERE id = ${cid}`).n, 0);
+  p = await sam.page(`/admin/leads.php?project=${E.pj.Alpha}`);
+  assert.match(p.text, /Leah Lead/);
+  assert.match(p.text, /leah@lead\.example/);
+  assert.match(p.text, /\+44 20 7946 0001/);
+  assert.match(p.text, /Chat deleted/);
+  assert.doesNotMatch(p.text, new RegExp(`inbox\\.php\\?c=${cid}"`));
+  const csv2 = await sam.req(`/admin/leads.php?project=${E.pj.Alpha}&format=csv&q=leah`);
+  assert.match(csv2.text, /"Leah Lead",leah@lead\.example,"'\+44 20 7946 0001",Billing,.*Chat deleted/);
+  // An email given later (no form) becomes a lead too, and survives Empty Trash.
+  const v2 = new Visitor(base, E.keys.Alpha, ORIGIN, '10.20.0.2');
+  assert.equal((await v2.send('hello there', { name: '', email: '' })).json.ok, true);
+  assert.equal(one(E.cfg, `SELECT COUNT(*) n FROM leads l JOIN conversations c ON c.id = l.conversation_id WHERE c.visitor_token = '${v2.token}'`).n, 0, 'no details yet: not a lead');
+  assert.equal((await v2.call('identify', { token: v2.token, name: 'Ivy Later', email: 'ivy@later.example' })).json.ok, true);
+  const cid2 = +one(E.cfg, "SELECT id FROM conversations WHERE visitor_email = 'ivy@later.example'").id;
+  await admin.api('delete_conversation', { conversation_id: cid2 }, 'POST');
+  assert.equal((await admin.api('empty_trash', { confirm: 'DELETE' }, 'POST')).status, 200);
+  p = await sam.page(`/admin/leads.php?project=${E.pj.Alpha}&q=ivy`);
+  assert.match(p.text, /Ivy Later/);
+  assert.match(p.text, /ivy@later\.example/);
 });

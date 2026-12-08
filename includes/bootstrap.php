@@ -5,7 +5,7 @@
 declare(strict_types=1);
 
 define('APP_ROOT', dirname(__DIR__));
-define('APP_VERSION', '2.6.1');
+define('APP_VERSION', '2.6.2');
 
 ini_set('display_errors', '0');
 ini_set('log_errors', '1');
@@ -41,6 +41,7 @@ require __DIR__ . '/visitor.php';
 require __DIR__ . '/transfer.php';
 require __DIR__ . '/images.php';
 require __DIR__ . '/live.php';
+require __DIR__ . '/leads.php';
 
 // Upgrade the database automatically after new files are uploaded.
 if (!empty($GLOBALS['CONFIG']['db_name']) && !defined('LC_INSTALLER')) {

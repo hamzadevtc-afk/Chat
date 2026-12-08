@@ -129,6 +129,7 @@ try {
             }
             q('UPDATE conversations SET visitor_name = COALESCE(?, visitor_name), visitor_email = COALESCE(?, visitor_email) WHERE id = ?',
                 [$name, $email, $conv['id']]);
+            lead_sync((int)$conv['id']); // kept in Leads even if the chat is deleted later
             json_ok();
 
         case 'ping': // the light check-in behind the Live visitors page (every visitor, chat or not)
@@ -409,12 +410,16 @@ function action_send(array $project, array $settings): never
     }
 
     touch_visitor($convId, clean_visitor_info($in['info'] ?? null), true);
+    lead_sync($convId); // kept in Leads even if the chat is deleted later
     if (($vid = live_vid($in['vid'] ?? '')) !== '') { // the Live visitors page shows them as chatting at once
         q('UPDATE live_visitors SET conversation_id = ? WHERE project_id = ? AND vid = ?', [$convId, $pid, $vid]);
     }
     // After the visitor already has the answer: ring the team's phones, look up the IP.
     after_response(fn() => push_visitor_message($convId, $msgId));
-    after_response(fn() => refresh_ip_info($convId));
+    after_response(function () use ($convId) {
+        refresh_ip_info($convId);
+        lead_sync($convId); // adds the location once it is known
+    });
     $m = q('SELECT * FROM messages WHERE id = ?', [$msgId])->fetch();
     $out = ['token' => $token, 'online' => $online, 'message' => visitor_message_out($m)];
     if (!empty($introId)) { // the invite, now the chat's first message, so the chat box can put it above
