@@ -5,7 +5,7 @@
 declare(strict_types=1);
 
 define('APP_ROOT', dirname(__DIR__));
-define('APP_VERSION', '2.4.0');
+define('APP_VERSION', '2.5.0');
 
 ini_set('display_errors', '0');
 ini_set('log_errors', '1');

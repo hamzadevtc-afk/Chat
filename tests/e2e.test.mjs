@@ -338,7 +338,7 @@ test('delete → confirmation dialog → Trash → Undo; purge needs typed confi
   await a.page.locator('[data-status="trash"]').click();
   await a.page.locator(`.conv-item[data-id="${cid}"]`).click();
   await a.page.locator('.banner.danger').waitFor();
-  await a.page.locator('button', { hasText: 'Delete forever' }).click();
+  await a.page.locator('.cv-actions button', { hasText: 'Delete forever' }).click();
   const ok = a.page.locator('dialog[open] [data-modal-ok]');
   assert.equal(await ok.isDisabled(), true, 'disabled until DELETE is typed');
   await a.page.locator('dialog[open] [data-modal-input]').fill('DELETE');
@@ -488,12 +488,16 @@ test('handover: Sam hands the chat to Kim, Kim accepts from the pop-up, then onl
   await v.w('.msg.v .tm', { hasText: SENT }).first().waitFor({ timeout: 8000 });
   const cid = convOf('I need help with a refund');
 
-  // Sam answers (the chat becomes Sam's) and offers it to Kim.
+  // Sam opens it first, so it becomes Sam's at once; Sam answers and hands it to Kim.
   await sam.page.goto(E.server.url + '/admin/inbox.php?c=' + cid);
+  await sam.page.locator('.owner-chip.me', { hasText: 'Assigned to you' }).waitFor({ timeout: 8000 });
   await sam.page.locator('.reply textarea').fill('Hi, Sam here');
   await sam.page.locator('.reply textarea').press('Enter');
   await sam.page.locator('.tm.agent', { hasText: 'Hi, Sam here' }).waitFor();
-  await sam.page.locator('select.assign-sel').selectOption(String(E.ids?.kim ?? +one(E.cfg, "SELECT id FROM users WHERE name='Kim Agent'").id));
+  await sam.page.locator('.cv-actions').getByRole('button', { name: 'Hand this chat to a colleague' }).click();
+  await sam.page.locator('.choice', { hasText: 'Kim Agent' }).click();
+  await sleep(300);
+  await sam.page.screenshot({ path: join(ART, 'handover-dialog.png') });
   await sam.page.locator('[data-modal-ok]').click();
   await sam.page.locator('.banner', { hasText: 'Waiting for Kim Agent to accept' }).waitFor({ timeout: 8000 });
   await sam.page.locator('.reply textarea').waitFor(); // Sam keeps the chat until Kim accepts

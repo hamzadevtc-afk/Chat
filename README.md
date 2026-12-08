@@ -70,6 +70,12 @@ Privacy: chatting visitors' IP addresses are sent to ipapi.is (turn it off in Se
 - Behind Cloudflare, the visitor IP header is trusted only on requests that really come from Cloudflare.
 - Light on shared hosting: the dashboard polls every 3.5 s (8 s in a background tab; phones get push), the chat box every 3 s when open, 12 s when closed and 30 s in a background tab; heartbeats skip unchanged writes, clean-ups run on one request in ten, a visitor typing several lines rings once per 10 s, responses are compressed and the dashboard's script and styles are cached by browsers.
 
+## Chat ownership, selecting chats, export
+
+- **The first person to open a new chat owns it.** Opening an unassigned open chat in the dashboard makes it yours at once (two people opening it at the same moment: exactly one wins). Only the owner replies; the owner (or an admin) uses **Hand over** to pass it to a colleague, who must accept; until then the owner keeps it. Others can **Request this chat**; admins can **Take over**.
+- **Select** (above the list): tick chats, or **Select all** shown, shift-click for a range. Then **Export**, **Move to Trash** (admins), or in the Trash **Restore** / **Delete forever**. **Empty Trash** (admins) erases every chat in the Trash after you type DELETE. Moving to Trash can be undone from the toast.
+- **Export**: from a chat's header or a selection, as a text file (easy to read) or a spreadsheet (.csv for Excel / Google Sheets), with times in your time zone. Exports are recorded in the audit log.
+
 ## Chat box pictures
 
 On each project page, **Avatar / logo picture** and **Launcher image** have an *Upload picture* button (PNG, JPG, WebP or GIF, up to 5 MB). The picture is checked, shrunk to 256 px and kept in the database (table `images`, served by `api/image.php`), so redeploying never loses it and nothing uploaded can run as code. Browsers keep each picture for a year; a new upload gets a new address. Pictures no project uses are removed a day later. Without a picture the avatar shows letters (*Avatar letters*, e.g. TD) on *Avatar background*.

@@ -192,6 +192,7 @@ function layout_end(array $scripts = []): void
     <div class="modal-icon" data-modal-icon><?= icon('alert') ?></div>
     <h2 id="modalTitle" data-modal-title></h2>
     <p data-modal-body class="muted"></p>
+    <fieldset class="choices" data-modal-choices hidden><legend class="sr-only" data-modal-choices-legend></legend></fieldset>
     <label data-modal-type hidden><span data-modal-type-label></span><input autocomplete="off" spellcheck="false" data-modal-input></label>
     <div class="modal-actions">
       <button value="cancel" class="btn ghost" data-modal-cancel>Cancel</button>

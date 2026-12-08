@@ -13,7 +13,7 @@ const TRASH_RETENTION_DEFAULT = 30; // days; 0 = keep deleted conversations fore
 function event_types(): array
 {
     return ['joined', 'left', 'replied', 'assigned', 'unassigned', 'closed', 'reopened', 'deleted', 'restored', 'blocked', 'unblocked',
-        'transfer_offered', 'transfer_requested', 'transferred', 'transfer_declined', 'transfer_cancelled', 'taken_over'];
+        'transfer_offered', 'transfer_requested', 'transferred', 'transfer_declined', 'transfer_cancelled', 'taken_over', 'claimed'];
 }
 
 function log_event(int $convId, ?array $u, string $type, ?string $detail = null): void
@@ -149,7 +149,7 @@ function agent_typing(int $convId): bool
 /** Users who may work on a project: every admin plus agents assigned to it. */
 function project_team(int $projectId): array
 {
-    return q("SELECT u.id, u.name, u.role FROM users u
+    return q("SELECT u.id, u.name, u.role, (u.is_away = 0 AND u.last_seen_at >= UTC_TIMESTAMP() - INTERVAL 120 SECOND) AS online FROM users u
               WHERE u.role = 'admin' OR EXISTS (SELECT 1 FROM project_users pu WHERE pu.project_id = ? AND pu.user_id = u.id)
               ORDER BY u.name", [$projectId])->fetchAll();
 }

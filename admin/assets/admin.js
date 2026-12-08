@@ -250,9 +250,11 @@
     if (!modal || typeof modal.showModal !== 'function') {
       // Very old browser: fall back to the built-in prompt/confirm.
       if (o.typeText) return Promise.resolve(window.prompt((o.body || '') + '\n\nType ' + o.typeText + ' to confirm') === o.typeText);
+      if (o.choices) { var c0 = o.choices.filter(function (c) { return !c.disabled; })[0]; return Promise.resolve(c0 && window.confirm(o.title + '\n\n' + c0.label) ? String(c0.value) : false); }
       return Promise.resolve(window.confirm(o.title + (o.body ? '\n\n' + o.body : '')));
     }
     $('[data-modal-title]', modal).textContent = o.title;
+    var mi = $('[data-modal-icon]', modal); mi.textContent = ''; icon(o.icon || (o.danger ? 'trash' : 'alert'), mi);
     $('[data-modal-body]', modal).textContent = o.body || '';
     var okB = $('[data-modal-ok]', modal), typeBox = $('[data-modal-type]', modal), input = $('[data-modal-input]', modal);
     okB.textContent = o.ok || 'OK';
@@ -260,6 +262,23 @@
     modal.classList.toggle('danger', !!o.danger);
     typeBox.hidden = !o.typeText;
     input.value = '';
+    // Optional list of choices (radio buttons); the promise then resolves to the chosen value, or false.
+    var chBox = $('[data-modal-choices]', modal);
+    $$('.choice', chBox).forEach(function (n) { n.remove(); });
+    chBox.hidden = !o.choices;
+    if (o.choices) {
+      $('[data-modal-choices-legend]', modal).textContent = o.title;
+      o.choices.forEach(function (c, i) {
+        var lab = el('label', 'choice' + (c.disabled ? ' disabled' : ''), null, chBox);
+        var r = el('input', '', null, lab);
+        r.type = 'radio'; r.name = 'modal_choice'; r.value = String(c.value); r.disabled = !!c.disabled;
+        if (c.value === o.selected || (o.selected === undefined && i === 0 && !c.disabled)) r.checked = true;
+        var tx = el('span', 'choice-text', null, lab);
+        el('strong', '', c.label, tx);
+        if (c.hint) el('small', 'muted', c.hint, tx);
+        if (c.dot) { var d = el('i', 'choice-dot ' + c.dot, null, lab); d.setAttribute('aria-hidden', 'true'); }
+      });
+    }
     okB.disabled = !!o.typeText;
     if (o.typeText) {
       $('[data-modal-type-label]', modal).textContent = 'Type ' + o.typeText + ' to confirm';
@@ -272,11 +291,14 @@
     }
     modal.returnValue = '';
     modal.showModal();
-    (o.typeText ? input : $('[data-modal-cancel]', modal)).focus();
+    var first = o.choices && ($('input:checked', chBox) || $('input:not(:disabled)', chBox));
+    (o.typeText ? input : first || $('[data-modal-cancel]', modal)).focus();
     return new Promise(function (resolve) {
       modal.addEventListener('close', function onClose() {
         modal.removeEventListener('close', onClose);
-        resolve(modal.returnValue === 'ok' && (!o.typeText || input.value.trim() === o.typeText));
+        var ok = modal.returnValue === 'ok' && (!o.typeText || input.value.trim() === o.typeText);
+        if (ok && o.choices) { var picked = $('input:checked', chBox); ok = picked ? picked.value : false; }
+        resolve(ok);
       });
     });
   }
@@ -1022,11 +1044,157 @@
     var rows = {};     // conversation id -> row element
     var lastUnread = {}; // conversation id -> unread count (for the flash effect)
     var V = {};
+    var TZ = (function () { try { return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'; } catch (e) { return 'UTC'; } })();
+
+    /* ---------- select several conversations: export, Trash, restore, delete forever ---------- */
+    var Sel = { on: false, ids: {}, anchor: 0 };
+    var selBtn = $('[data-select-mode]', root), bar = $('[data-bulk-bar]', root), allBox = $('[data-select-all]', root);
+    var countEl = $('[data-bulk-count]', root), emptyBtn = $('[data-empty-trash]', root);
+    function bulkBtn(k) { return $('[data-bulk="' + k + '"]', root); }
+    function selIds() { return Object.keys(Sel.ids).filter(function (id) { return rows[id]; }).map(Number); }
+    function paintRow(row) {
+      var on = !!Sel.ids[row.dataset.id];
+      row.classList.toggle('picked', Sel.on && on);
+      if (Sel.on) { row.setAttribute('role', 'checkbox'); row.setAttribute('aria-checked', on ? 'true' : 'false'); }
+      else { row.removeAttribute('role'); row.removeAttribute('aria-checked'); }
+    }
+    function setSelecting(on) {
+      Sel.on = on; Sel.ids = {}; Sel.anchor = 0;
+      root.classList.toggle('selecting', on);
+      bar.hidden = !on;
+      selBtn.setAttribute('aria-pressed', on ? 'true' : 'false');
+      selBtn.classList.toggle('on', on);
+      Object.keys(rows).forEach(function (k) { paintRow(rows[k]); });
+      refreshBar();
+      if (on) allBox.focus(); else selBtn.focus();
+    }
+    function setLabel(b, text) { if (b) { $('span', b).textContent = text; } }
+    function refreshBar() {
+      var trash = S.status === 'trash';
+      if (emptyBtn) { emptyBtn.hidden = !trash; emptyBtn.disabled = trash && S.listLoaded && !Object.keys(rows).length; }
+      if (!Sel.on) return;
+      var ids = selIds(), n = ids.length, total = Object.keys(rows).length;
+      countEl.textContent = n ? n + ' selected' : 'Select all';
+      allBox.checked = n > 0 && n === total;
+      allBox.indeterminate = n > 0 && n < total;
+      allBox.disabled = !total;
+      allBox.setAttribute('aria-label', n === total && n ? 'Clear selection' : 'Select all ' + total + ' conversations shown');
+      var ex = bulkBtn('export'), tr = bulkBtn('trash'), rs = bulkBtn('restore'), pg = bulkBtn('purge');
+      ex.disabled = !n; setLabel(ex, n ? 'Export ' + n : 'Export');
+      if (tr) { tr.hidden = trash; tr.disabled = !n; setLabel(tr, n ? 'Move ' + n + ' to Trash' : 'Move to Trash'); }
+      if (rs) { rs.hidden = !trash; rs.disabled = !n; setLabel(rs, n ? 'Restore ' + n : 'Restore'); }
+      if (pg) { pg.hidden = !trash; pg.disabled = !n; setLabel(pg, n ? 'Delete ' + n + ' forever' : 'Delete forever'); }
+    }
+    function pick(row, e) {
+      var id = +row.dataset.id;
+      if (e && e.shiftKey && Sel.anchor && rows[Sel.anchor]) {
+        // Shift-click: everything between the last clicked row and this one.
+        var list = $$('.conv-item', listBox), a = list.indexOf(rows[Sel.anchor]), b = list.indexOf(row), on = !Sel.ids[id];
+        list.slice(Math.min(a, b), Math.max(a, b) + 1).forEach(function (r) { if (on) Sel.ids[r.dataset.id] = 1; else delete Sel.ids[r.dataset.id]; paintRow(r); });
+      } else {
+        if (Sel.ids[id]) delete Sel.ids[id]; else Sel.ids[id] = 1;
+        paintRow(row);
+      }
+      Sel.anchor = id;
+      refreshBar();
+    }
+    selBtn.onclick = function () { setSelecting(!Sel.on); };
+    $('[data-bulk-cancel]', root).onclick = function () { setSelecting(false); };
+    allBox.onchange = function () {
+      var all = allBox.checked;
+      Sel.ids = {};
+      if (all) Object.keys(rows).forEach(function (k) { Sel.ids[k] = 1; });
+      Object.keys(rows).forEach(function (k) { paintRow(rows[k]); });
+      refreshBar();
+    };
+    root.addEventListener('keydown', function (e) {
+      if (e.key === 'Escape' && Sel.on && !(modal && modal.open)) { e.preventDefault(); setSelecting(false); }
+    });
+    function afterBulk(ids) {
+      ids.forEach(function (id) { if (rows[id]) { rows[id].remove(); delete rows[id]; } delete Sel.ids[id]; });
+      if (ids.indexOf(S.conv) >= 0) closeView();
+      refreshBar();
+      loadList();
+    }
+    function bulk(op, ids, b) {
+      busy(b, true);
+      return api('bulk', { op: op, ids: ids.join(','), confirm: op === 'purge' ? 'DELETE' : '' }, 'POST').then(function (j) {
+        afterBulk(ids);
+        return j;
+      }, function (e) { toast('Could not update the conversations. ' + errText(e), 'error'); loadList(); throw e; })
+        .then(function (j) { busy(b, false); return j; }, function () { busy(b, false); });
+    }
+    function plural(n, one) { return n + ' ' + one + (n === 1 ? '' : 's'); }
+    bulkBtn('export').onclick = function () { exportChats(selIds()); };
+    if (bulkBtn('trash')) bulkBtn('trash').onclick = function () {
+      var ids = selIds(), b = this;
+      confirmDialog({
+        title: 'Move ' + plural(ids.length, 'conversation') + ' to Trash?', ok: 'Move to Trash', danger: true,
+        body: 'They disappear from the visitors\' chat boxes. Messages are kept and can be restored from the Trash.'
+      }).then(function (ok) {
+        if (!ok) return;
+        bulk('trash', ids, b).then(function (j) {
+          if (!j) return;
+          toast(plural(j.done, 'conversation') + ' moved to Trash' + (j.retention_days ? ' (kept ' + j.retention_days + ' days)' : ''), {
+            action: { label: 'Undo', fn: function () { api('bulk', { op: 'restore', ids: ids.join(',') }, 'POST').then(function () { toast('Restored'); loadList(); }, function (e) { toast('Could not restore. ' + errText(e), 'error'); }); } },
+            timeout: 10000
+          });
+        });
+      });
+    };
+    if (bulkBtn('restore')) bulkBtn('restore').onclick = function () {
+      var ids = selIds();
+      bulk('restore', ids, this).then(function (j) { if (j) toast(plural(j.done, 'conversation') + ' restored'); });
+    };
+    if (bulkBtn('purge')) bulkBtn('purge').onclick = function () {
+      var ids = selIds(), b = this;
+      confirmDialog({
+        title: 'Delete ' + plural(ids.length, 'conversation') + ' forever?', ok: 'Delete forever', danger: true, typeText: 'DELETE',
+        body: 'Every message and its activity log is erased from the database. This cannot be undone.'
+      }).then(function (ok) {
+        if (!ok) return;
+        bulk('purge', ids, b).then(function (j) { if (j) toast(plural(j.done, 'conversation') + ' permanently deleted'); });
+      });
+    };
+    if (emptyBtn) emptyBtn.onclick = function () {
+      var b = emptyBtn;
+      confirmDialog({
+        title: 'Empty the Trash?', ok: 'Empty Trash', danger: true, typeText: 'DELETE',
+        body: 'Every conversation in the Trash, in all projects, is erased for good with its messages. This cannot be undone.'
+      }).then(function (ok) {
+        if (!ok) return;
+        busy(b, true);
+        api('empty_trash', { confirm: 'DELETE' }, 'POST').then(function (j) {
+          afterBulk(Object.keys(rows).map(Number));
+          toast(j.done ? 'Trash emptied: ' + plural(j.done, 'conversation') + ' deleted' : 'The Trash was already empty');
+        }, function (e) { toast('Could not empty the Trash. ' + errText(e), 'error'); }).then(function () { busy(b, false); refreshBar(); });
+      });
+    };
+    function exportChats(ids) {
+      if (!ids.length) return;
+      confirmDialog({
+        title: ids.length === 1 ? 'Export this conversation' : 'Export ' + ids.length + ' conversations', ok: 'Download', icon: 'download',
+        body: 'Includes every message, with times in your time zone (' + TZ + ').',
+        choices: [
+          { value: 'txt', label: 'Text file (.txt)', hint: 'Easy to read, print or attach to an email' },
+          { value: 'csv', label: 'Spreadsheet (.csv)', hint: 'Opens in Excel or Google Sheets, one row per message' }
+        ]
+      }).then(function (fmt) {
+        if (!fmt) return;
+        var a = el('a', '', null, document.body);
+        a.href = 'export.php?' + new URLSearchParams({ ids: ids.join(','), format: fmt, tz: TZ });
+        a.download = '';
+        a.click();
+        a.remove();
+        toast('Download started');
+      });
+    }
 
     projSel.onchange = function () { S.project = +projSel.value; S.limit = 30; syncUrl(); resetList(); loadList(); };
     $$('[data-status]', root).forEach(function (b) {
       b.onclick = function () {
         S.status = b.dataset.status; S.limit = 30;
+        Sel.ids = {}; Sel.anchor = 0;
         $$('[data-status]', root).forEach(function (x) { x.classList.toggle('on', x === b); x.setAttribute('aria-selected', x === b ? 'true' : 'false'); });
         resetList(); loadList();
       };
@@ -1088,6 +1256,7 @@
       $$('.skeleton, .list-state', listBox).forEach(function (n) { n.remove(); });
       if (!items.length) {
         Object.keys(rows).forEach(function (k) { rows[k].remove(); }); rows = {};
+        Sel.ids = {}; refreshBar();
         listState(S.status === 'trash' ? 'trash' : 'inbox', S.q ? 'No conversations match “' + S.q + '”.' : EMPTY[S.status] || EMPTY.all);
         return;
       }
@@ -1102,12 +1271,14 @@
         }
         lastUnread[c.id] = c.unread;
       });
-      Object.keys(rows).forEach(function (id) { if (!seen[id]) { rows[id].remove(); delete rows[id]; } });
+      Object.keys(rows).forEach(function (id) { if (!seen[id]) { rows[id].remove(); delete rows[id]; delete Sel.ids[id]; } });
+      refreshBar();
     }
     function createRow(id) {
       var row = el('button', 'conv-item');
       row.type = 'button';
       row.dataset.id = id;
+      icon('check', el('span', 'ci-check', null, row));
       var top = el('div', 'ci-top', null, row);
       row._name = el('span', 'ci-name', '', top);
       row._time = el('span', 'ci-time', '', top);
@@ -1115,13 +1286,15 @@
       row._prev = el('span', 'ci-preview', '', bot);
       row._badge = el('span', 'badge', '', bot);
       row._meta = el('div', 'ci-meta', null, row);
-      row.onclick = function () { open(+row.dataset.id); };
+      row.onclick = function (e) { if (Sel.on) { e.preventDefault(); pick(row, e); } else open(+row.dataset.id); };
       rows[id] = row;
+      paintRow(row);
       return row;
     }
     function setText(n, t) { if (n.textContent !== t) n.textContent = t; }
     function updateRow(row, c) {
       var unread = c.unread > 0 && c.id !== S.conv && S.status !== 'trash';
+      row._owner = c.assigned_user_id || 0;
       row.classList.toggle('unread', unread);
       row.classList.toggle('active', c.id === S.conv);
       var name = c.visitor_name || 'Visitor #' + c.id;
@@ -1275,22 +1448,23 @@
           btn('Delete forever', 'ghost sm danger-text', 'trash', V.actions).onclick = function () { purgeConv(this); };
         }
       } else {
-        // Assignment: take it, release it, hand it to a colleague (they accept), or ask for it.
-        var cur = c.assigned_user_id || 0, owner = cur === ME.id, canGive = owner || IS_ADMIN;
-        var sel = el('select', 'assign-sel', null, V.actions);
-        sel.setAttribute('aria-label', 'Assigned agent');
-        var opt0 = el('option', '', 'Unassigned', sel); opt0.value = 0;
-        if (cur && !canGive) opt0.disabled = true;
-        c.team.forEach(function (m) {
-          var label = m.name;
-          if (m.id === ME.id) label = cur && !owner ? (IS_ADMIN ? 'Me — take over' : 'Me — request this chat') : 'Me (' + m.name + ')';
-          else if (m.id !== cur && canGive) label = m.name + ' — hand over';
-          var o = el('option', '', label, sel);
-          o.value = m.id;
-          if (m.id !== ME.id && m.id !== cur && !canGive) o.disabled = true;
-        });
-        sel.value = cur;
-        sel.onchange = function () { assignChoice(+sel.value, cur, sel); };
+        // Who owns the chat, in words; the owner (or an admin) can hand it over. The first person to open a
+        // new chat becomes its owner automatically; nobody else can reply until it is handed over.
+        var cur = c.assigned_user_id || 0, owner = cur === ME.id;
+        var chip = el('span', 'owner-chip' + (owner ? ' me' : cur ? '' : ' none'), null, V.actions);
+        icon('user-check', chip);
+        el('span', '', cur ? (owner ? 'Assigned to you' : 'Assigned to ' + c.assigned_to) : 'Unassigned', chip);
+        chip.title = cur ? (owner ? 'Only you can reply to this chat' : 'Only ' + c.assigned_to + ' can reply to this chat') : 'Nobody owns this chat yet';
+        if (!cur) {
+          var tk = btn('Take chat', 'primary sm', 'user-check', V.actions, 'Make this chat yours');
+          tk.onclick = function () { assign(ME.id, 0, tk); };
+        }
+        if (owner || IS_ADMIN) {
+          var hb = btn('Hand over', 'ghost sm', 'handover', V.actions, 'Hand this chat to a colleague');
+          if (c.transfer) { hb.disabled = true; hb.title = 'A handover is already waiting for an answer'; }
+          hb.onclick = function () { handOver(hb); };
+        }
+        btn('', 'ghost sm', 'download', V.actions, 'Export conversation').onclick = function () { exportChats([c.id]); };
         var tg = btn(c.status === 'open' ? 'Close' : 'Reopen', 'ghost sm', c.status === 'open' ? 'lock' : 'unlock', V.actions, c.status === 'open' ? 'Close conversation' : 'Reopen conversation');
         tg.onclick = function () { toggleStatus(tg); };
         if (c.visitor_email) btn('', 'ghost sm', 'copy', V.actions, 'Copy visitor email').onclick = function () { copyText(c.visitor_email).then(function () { toast('Email copied'); }); };
@@ -1524,7 +1698,8 @@
       blocked: ['info', 'blocked'], unblocked: ['info', 'unblocked'],
       transfer_offered: ['user-check', 'offered the chat to'], transfer_requested: ['user-check', 'asked for the chat'],
       transferred: ['user-check', 'accepted the handover:'], transfer_declined: ['user-check', 'declined the handover'],
-      transfer_cancelled: ['user-check', 'withdrew the handover'], taken_over: ['user-check', 'took over the chat from']
+      transfer_cancelled: ['user-check', 'withdrew the handover'], taken_over: ['user-check', 'took over the chat from'],
+      claimed: ['user-check', 'became the owner (opened it first)']
     };
     function who(item) { return item.user_id === ME.id ? 'You' : (item.actor || 'Someone'); }
     function itemNode(it) {
@@ -1628,11 +1803,16 @@
       S.msgBusy = true;
       var p = { conversation_id: id };
       if (!initial) { p.after_id = S.lastId; p.after_event = S.lastEvent; }
+      else if (S.status !== 'trash') p.claim = 1; // the first person to open a new chat becomes its owner
       api('messages', p).then(function (j) {
         if (gen !== S.gen) return;
         var prevStatus = S.data && S.data.status, prevDeleted = S.data && S.data.deleted_at, prevAssigned = S.data && S.data.assigned_user_id, prevTransfer = S.data && tSig(S.data);
         var prevRead = S.data && S.data.visitor_read_id;
         S.data = j.conversation;
+        if (initial && rows[id] && !rows[id]._owner && S.data.assigned_user_id) {
+          if (S.data.assigned_user_id === ME.id) toast('You opened this chat first, so it’s yours now');
+          loadList();
+        }
         var items = toItems(j);
         if (initial) {
           S.items = []; S.ids = {};
@@ -1815,25 +1995,30 @@
           function (e) { if (b) busy(b, false); toast('Could not take over. ' + errText(e), 'error'); afterTransfer(); });
       });
     }
-    function assignChoice(target, cur, sel) {
-      var name = (S.data.team.filter(function (m) { return m.id === target; })[0] || {}).name || 'them';
-      sel.value = cur; // the select only changes once the server agrees
-      if (target === cur) return;
-      if (target === ME.id && cur && cur !== ME.id) return IS_ADMIN ? takeOver(null) : requestChat(sel);
-      if (target === ME.id || target === 0) return assign(target, cur, sel);
+    function handOver(b) {
+      var c = S.data, cur = c.assigned_user_id || 0, owner = cur === ME.id;
+      var choices = c.team.filter(function (m) { return m.id !== ME.id && m.id !== cur; }).map(function (m) {
+        return { value: m.id, label: m.name, hint: m.online ? 'Online now' : 'Offline — gets a phone notification', dot: m.online ? 'on' : 'off' };
+      });
+      if (owner) choices.push({ value: 0, label: 'Nobody — put it back in Unassigned', hint: 'The next person who opens it becomes the owner' });
+      if (!choices.length) { toast('Nobody else is on this project\'s team yet. Add agents under Projects.'); return; }
       confirmDialog({
-        title: 'Hand this chat to ' + name + '?', ok: 'Send to ' + name,
-        body: name + ' gets a notification and must accept. ' + (cur ? (cur === ME.id ? 'You keep' : S.data.assigned_to + ' keeps') + ' the chat until then.' : '')
-      }).then(function (ok) {
-        if (!ok) return;
-        sel.disabled = true;
-        api('transfer', { conversation_id: S.conv, user_id: target }, 'POST').then(function () {
+        title: 'Hand this chat over', ok: 'Hand over', icon: 'handover',
+        body: cur ? (owner ? 'You' : c.assigned_to) + ' keep' + (owner ? '' : 's') + ' the chat until the colleague accepts. They get a notification.' : 'The colleague gets a notification and must accept.',
+        choices: choices
+      }).then(function (v) {
+        if (v === false) return;
+        var to = +v, name = (c.team.filter(function (m) { return m.id === to; })[0] || {}).name || 'them';
+        if (to === 0) return assign(0, cur, b);
+        busy(b, true);
+        api('transfer', { conversation_id: S.conv, user_id: to }, 'POST').then(function () {
           toast('Sent to ' + name + '. You’ll be notified when they answer.');
           afterTransfer();
         }, function (e) {
+          busy(b, false);
           toast(e.message === 'transfer_pending' ? 'A handover for this chat is already waiting for an answer.' : 'Could not hand over. ' + errText(e), 'error');
           afterTransfer();
-        }).then(function () { sel.disabled = false; });
+        });
       });
     }
     function toggleStatus(b) {
@@ -1844,16 +2029,16 @@
         loadMessages(false); loadList();
       }, function (e) { busy(b, false); toast('Could not update the conversation. ' + errText(e), 'error'); });
     }
-    function assign(target, expect, sel) {
-      sel.disabled = true;
+    function assign(target, expect, b) {
+      busy(b, true);
       api('assign', { conversation_id: S.conv, user_id: target, expect: expect }, 'POST').then(function () {
-        toast(target === 0 ? 'Conversation unassigned' : target === ME.id ? 'Assigned to you' : 'Conversation assigned');
+        toast(target === 0 ? 'Back in Unassigned — the next person who opens it gets it' : 'This chat is now yours');
         loadMessages(false); loadList();
       }, function (e) {
-        sel.value = expect;
-        toast(e.message === 'conflict' ? 'Someone changed the assignment a moment ago' + (e.data && e.data.assigned_to ? ' — it is now ' + e.data.assigned_to : '') + '.' : errText(e), 'error');
+        busy(b, false);
+        toast(e.message === 'conflict' ? 'Someone changed the owner a moment ago' + (e.data && e.data.assigned_to ? ' — it is now ' + e.data.assigned_to : '') + '.' : errText(e), 'error');
         loadMessages(false);
-      }).then(function () { sel.disabled = false; });
+      });
     }
     function deleteConv(b) {
       var id = S.conv, name = V.name.textContent;

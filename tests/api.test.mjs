@@ -1108,3 +1108,121 @@ test('keep me signed in: survives the session ending; logout and password change
   assert.equal((await k.req('/admin/index.php')).status, 303);
   assert.equal(+one(E.cfg, `SELECT COUNT(*) AS n FROM remember_tokens WHERE user_id = ${E.ids.kim}`).n, 0);
 });
+
+/* ---------------- ownership on first open, bulk Trash, Empty Trash, export ---------------- */
+test('the first person to open a new chat becomes its owner; only one wins a race', async () => {
+  const v = new Visitor(base, E.keys.Alpha, ORIGIN, '10.12.0.1');
+  await v.send('who will take me?');
+  const cid = +one(E.cfg, `SELECT id FROM conversations WHERE visitor_token='${v.token}'`).id;
+  // Background refreshes and other sites never take a chat: only an explicit open from the dashboard.
+  await sam.api('messages', { conversation_id: cid });
+  assert.equal(one(E.cfg, `SELECT assigned_user_id a FROM conversations WHERE id=${cid}`).a, null);
+  const noCsrf = await sam.req(`/admin/api.php?action=messages&conversation_id=${cid}&claim=1`);
+  assert.equal(noCsrf.status, 200);
+  assert.equal(one(E.cfg, `SELECT assigned_user_id a FROM conversations WHERE id=${cid}`).a, null);
+  // Sam and Kim open it at the same moment: exactly one owner.
+  const [s, k] = await Promise.all([sam.api('messages', { conversation_id: cid, claim: 1 }), admin.api('messages', { conversation_id: cid, claim: 1 })]);
+  const owner = +one(E.cfg, `SELECT assigned_user_id a FROM conversations WHERE id=${cid}`).a;
+  assert.ok([E.ids.sam, E.ids.admin].includes(owner));
+  const mine = owner === E.ids.sam ? s : k, theirs = owner === E.ids.sam ? k : s;
+  assert.equal(mine.json.conversation.can_reply, true);
+  assert.equal(theirs.json.conversation.can_reply, false);
+  assert.equal(+one(E.cfg, `SELECT COUNT(*) n FROM conversation_events WHERE conversation_id=${cid} AND type='claimed'`).n, 1);
+  assert.ok(mine.json.events.some(e => e.type === 'claimed') || theirs.json.events.some(e => e.type === 'claimed'));
+  // Opening it again (by anyone) changes nothing.
+  await sam.api('messages', { conversation_id: cid, claim: 1 });
+  await admin.api('messages', { conversation_id: cid, claim: 1 });
+  assert.equal(+one(E.cfg, `SELECT assigned_user_id a FROM conversations WHERE id=${cid}`).a, owner);
+  // The team list says who is online, for the hand-over dialog.
+  assert.equal(typeof mine.json.conversation.team[0].online, 'boolean');
+});
+
+test('bulk: move many to Trash, restore, delete forever; admins only, own projects only', async () => {
+  const ids = [];
+  for (let i = 0; i < 3; i++) {
+    const v = new Visitor(base, E.keys.Alpha, ORIGIN, `10.13.0.${i + 1}`);
+    await v.send('bulk ' + i);
+    ids.push(+one(E.cfg, `SELECT id FROM conversations WHERE visitor_token='${v.token}'`).id);
+  }
+  assert.equal((await sam.api('bulk', { op: 'trash', ids: ids.join(',') }, 'POST')).status, 403);
+  assert.equal((await admin.api('bulk', { op: 'nuke', ids: ids.join(',') }, 'POST')).status, 422);
+  assert.equal((await admin.api('bulk', { op: 'trash', ids: '' }, 'POST')).status, 422);
+  let r = await admin.api('bulk', { op: 'trash', ids: ids.join(',') + ',999999' }, 'POST');
+  assert.equal(r.status, 200);
+  assert.equal(r.json.done, 3);
+  assert.equal(r.json.skipped, 1);
+  assert.equal(+one(E.cfg, `SELECT COUNT(*) n FROM conversations WHERE id IN (${ids}) AND deleted_at IS NOT NULL`).n, 3);
+  assert.equal(+one(E.cfg, `SELECT COUNT(*) n FROM conversation_events WHERE conversation_id IN (${ids}) AND type='deleted'`).n, 3);
+  r = await admin.api('bulk', { op: 'restore', ids: ids.join(',') }, 'POST');
+  assert.equal(r.json.done, 3);
+  // Purge needs the typed confirmation and only takes chats already in the Trash.
+  assert.equal((await admin.api('bulk', { op: 'purge', ids: ids.join(',') }, 'POST')).status, 422);
+  r = await admin.api('bulk', { op: 'purge', ids: ids.join(','), confirm: 'DELETE' }, 'POST');
+  assert.equal(r.json.done, 0, 'not in the Trash: nothing deleted');
+  await admin.api('bulk', { op: 'trash', ids: ids.slice(0, 2).join(',') }, 'POST');
+  r = await admin.api('bulk', { op: 'purge', ids: ids.join(','), confirm: 'DELETE' }, 'POST');
+  assert.equal(r.json.done, 2);
+  assert.equal(sql(E.cfg, `SELECT id FROM conversations WHERE id IN (${ids})`).length, 1);
+  assert.ok(sql(E.cfg, "SELECT detail FROM audit_log WHERE action='purge' AND target='conversations:2'").length);
+});
+
+test('Empty Trash: typed confirmation, admins only, removes every trashed chat and nothing else', async () => {
+  const v = new Visitor(base, E.keys.Alpha, ORIGIN, '10.14.0.1');
+  await v.send('trash me');
+  const cid = +one(E.cfg, `SELECT id FROM conversations WHERE visitor_token='${v.token}'`).id;
+  await admin.api('delete_conversation', { conversation_id: cid }, 'POST');
+  const live = +one(E.cfg, 'SELECT COUNT(*) n FROM conversations WHERE deleted_at IS NULL').n;
+  assert.equal((await sam.api('empty_trash', { confirm: 'DELETE' }, 'POST')).status, 403);
+  assert.equal((await admin.api('empty_trash', {}, 'POST')).status, 422);
+  const r = await admin.api('empty_trash', { confirm: 'DELETE' }, 'POST');
+  assert.equal(r.status, 200);
+  assert.ok(r.json.done >= 1);
+  assert.equal(+one(E.cfg, 'SELECT COUNT(*) n FROM conversations WHERE deleted_at IS NOT NULL').n, 0);
+  assert.equal(+one(E.cfg, 'SELECT COUNT(*) n FROM conversations WHERE deleted_at IS NULL').n, live);
+  assert.equal((await admin.api('empty_trash', { confirm: 'DELETE' }, 'POST')).json.done, 0);
+});
+
+test('export: text and spreadsheet downloads, only chats you can see, formulas made harmless', async () => {
+  const v = new Visitor(base, E.keys.Alpha, ORIGIN, '10.15.0.1');
+  await v.send('=HYPERLINK("http://evil.test","click")');
+  await v.send('second line\nwith a break');
+  const cid = +one(E.cfg, `SELECT id FROM conversations WHERE visitor_token='${v.token}'`).id;
+  await sam.api('reply', { conversation_id: cid, body: 'Hello from Sam', client_id: 'exp-sam-00001' }, 'POST');
+
+  let r = await sam.req(`/admin/export.php?ids=${cid}&format=txt&tz=Asia/Karachi`);
+  assert.equal(r.status, 200);
+  assert.match(r.headers.get('content-type'), /^text\/plain/);
+  assert.match(r.headers.get('content-disposition'), new RegExp(`attachment; filename="chat-${cid}-\\d{4}-\\d{2}-\\d{2}\\.txt"`));
+  assert.match(r.text, new RegExp(`Conversation #${cid} — Alpha`));
+  assert.match(r.text, /Asia\/Karachi/);
+  assert.match(r.text, /Sam Agent:\n  Hello from Sam/);
+  assert.match(r.text, /second line\n  with a break/);
+
+  r = await sam.req(`/admin/export.php?ids=${cid}&format=csv`);
+  assert.match(r.headers.get('content-type'), /^text\/csv/);
+  assert.match(r.text, /^\uFEFF?Conversation,Project,Visitor/); // fetch drops the BOM that Excel needs
+  assert.ok(r.text.includes(`"'=HYPERLINK(""http://evil.test"",""click"")"`), 'formula escaped');
+  assert.ok(r.text.includes('Hello from Sam'));
+
+  // Olly is not on Alpha: nothing. Bad time zones fall back to UTC.
+  assert.equal((await olly.req(`/admin/export.php?ids=${cid}&format=txt`)).status, 404);
+  assert.match((await sam.req(`/admin/export.php?ids=${cid}&tz=Mars/Base`)).text, /\(UTC\)/);
+  // Not logged in: sent to the login page.
+  assert.equal((await new Client(base).req(`/admin/export.php?ids=${cid}`)).status, 303);
+  // Several at once, recorded in the audit log.
+  const other = +one(E.cfg, `SELECT id FROM conversations WHERE project_id=${E.pj.Alpha} AND deleted_at IS NULL AND id<>${cid} ORDER BY id LIMIT 1`).id;
+  r = await admin.req(`/admin/export.php?ids=${cid},${other}&format=txt`);
+  assert.match(r.headers.get('content-disposition'), /filename="chats-2-/);
+  assert.equal((r.text.match(/^Conversation #/gm) || []).length, 2);
+  assert.ok(sql(E.cfg, "SELECT id FROM audit_log WHERE action='export'").length >= 3);
+});
+
+test('inbox page has the select bar and, for admins, Empty Trash', async () => {
+  const a = await admin.page('/admin/inbox.php');
+  assert.match(a.text, /data-select-mode/);
+  assert.match(a.text, /data-empty-trash/);
+  assert.match(a.text, /data-bulk="trash"/);
+  const s = await sam.page('/admin/inbox.php');
+  assert.match(s.text, /data-bulk="export"/);
+  assert.doesNotMatch(s.text, /data-empty-trash|data-bulk="trash"/);
+});

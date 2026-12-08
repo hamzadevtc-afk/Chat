@@ -40,6 +40,8 @@ $routes = [
     'block'                => 'POST',
     'unblock'              => 'POST',
     'upload_image'         => 'POST',
+    'bulk'                 => 'POST',
+    'empty_trash'          => 'POST',
 ];
 if (!isset($routes[$action])) {
     json_err('unknown_action', 400);
@@ -111,7 +113,7 @@ function conversation_out(array $c, array $u): array
         'deleted_at'       => iso($c['deleted_at']),
         'deleted_by'       => user_name($c['deleted_by'] !== null ? (int)$c['deleted_by'] : null),
         'created_at'       => iso($c['created_at']),
-        'team'             => array_map(fn($r) => ['id' => (int)$r['id'], 'name' => $r['name']], project_team((int)$c['project_id'])),
+        'team'             => array_map(fn($r) => ['id' => (int)$r['id'], 'name' => $r['name'], 'online' => (bool)$r['online']], project_team((int)$c['project_id'])),
         'can_delete'       => is_admin($u),
         // Visitor details panel: journey from the widget, IP facts, bot-check result, verdict.
         'visitor'          => [
@@ -323,6 +325,19 @@ try {
         case 'messages':
             $c = conversation_for($u, (int)($in['conversation_id'] ?? 0), is_admin($u));
             $cid = (int)$c['id'];
+            // Only the dashboard itself (it sends the CSRF header) marks read or takes a chat: a link on another site can't.
+            $fromDashboard = csrf_valid($_SERVER['HTTP_X_CSRF_TOKEN'] ?? null);
+            // The first person to open a new (unassigned, open) chat becomes its owner. Atomic: if two
+            // people open it at the same moment, exactly one gets it.
+            if ($fromDashboard && !empty($in['claim']) && $c['deleted_at'] === null && $c['status'] === 'open' && $c['assigned_user_id'] === null) {
+                $took = q('UPDATE conversations SET assigned_user_id = ?, updated_at = UTC_TIMESTAMP()
+                           WHERE id = ? AND assigned_user_id IS NULL AND deleted_at IS NULL AND status = \'open\'', [$u['id'], $cid])->rowCount();
+                if ($took) {
+                    transfer_expire_all($cid);
+                    log_event($cid, $u, 'claimed');
+                }
+                $c = conversation_for($u, $cid, is_admin($u));
+            }
             $after = max(0, (int)($in['after_id'] ?? 0));
             $afterEvent = max(0, (int)($in['after_event'] ?? 0));
             $before = max(0, (int)($in['before_id'] ?? 0));
@@ -356,8 +371,6 @@ try {
             // Mark read (agents share one inbox, as before).
             if ($c['deleted_at'] === null) {
                 $maxId = (int)q('SELECT COALESCE(MAX(id), 0) FROM messages WHERE conversation_id = ?', [$cid])->fetchColumn();
-                // Only the dashboard itself marks read (it sends the CSRF header): a link on another site can't.
-                $fromDashboard = csrf_valid($_SERVER['HTTP_X_CSRF_TOKEN'] ?? null);
                 if ($fromDashboard && ((int)$c['unread_for_agent'] > 0 || (int)$c['agent_read_id'] < $maxId)) {
                     q('UPDATE conversations SET unread_for_agent = 0, agent_read_id = GREATEST(agent_read_id, ?) WHERE id = ?', [$maxId, $cid]);
                 }
@@ -774,6 +787,74 @@ try {
                 }
             });
             json_ok(['retention_days' => trash_retention_days()]);
+
+        /* ------------------------------------------------------------------
+         * bulk: op = trash | restore | purge, ids = comma-separated conversation ids (max 500).
+         *   purge also needs confirm=DELETE and only removes chats already in the Trash.
+         * empty_trash: confirm=DELETE; permanently removes every chat in the Trash.
+         * Admins only. Returns {done, skipped}.
+         * ---------------------------------------------------------------- */
+        case 'bulk':
+            if (!is_admin($u)) {
+                json_err('forbidden', 403);
+            }
+            $op = (string)($in['op'] ?? '');
+            if (!in_array($op, ['trash', 'restore', 'purge'], true)) {
+                json_err('bad_op', 422);
+            }
+            if ($op === 'purge' && (string)($in['confirm'] ?? '') !== 'DELETE') {
+                json_err('confirmation_required', 422);
+            }
+            $ids = array_slice(array_values(array_unique(array_filter(array_map('intval', explode(',', (string)($in['ids'] ?? '')))))), 0, 500);
+            if (!$ids) {
+                json_err('no_selection', 422);
+            }
+            $res = tx(function () use ($u, $ids, $op) {
+                $rows = q('SELECT id, project_id, deleted_at, visitor_name FROM conversations WHERE id IN (' . in_placeholders($ids) . ') FOR UPDATE', $ids)->fetchAll();
+                $want = array_values(array_filter($rows, fn($r) => can_access_project($u, (int)$r['project_id'])
+                    && ($op === 'trash' ? $r['deleted_at'] === null : $r['deleted_at'] !== null)));
+                $done = array_map(fn($r) => (int)$r['id'], $want);
+                if ($done) {
+                    $in = in_placeholders($done);
+                    if ($op === 'trash') {
+                        q("UPDATE conversations SET deleted_at = UTC_TIMESTAMP(), deleted_by = ?, updated_at = UTC_TIMESTAMP() WHERE id IN ($in)", [$u['id'], ...$done]);
+                        foreach ($done as $id) {
+                            log_event($id, $u, 'deleted');
+                        }
+                    } elseif ($op === 'restore') {
+                        q("UPDATE conversations SET deleted_at = NULL, deleted_by = NULL, updated_at = UTC_TIMESTAMP() WHERE id IN ($in)", $done);
+                        foreach ($done as $id) {
+                            log_event($id, $u, 'restored');
+                        }
+                    } else {
+                        q("DELETE FROM conversations WHERE id IN ($in)", $done);
+                    }
+                    audit($u, ['trash' => 'delete', 'restore' => 'restore', 'purge' => 'purge'][$op], 'conversations:' . count($done),
+                        'ids ' . implode(',', $done));
+                }
+                return ['done' => count($done), 'skipped' => count($ids) - count($done)];
+            });
+            json_ok($res + ['retention_days' => trash_retention_days()]);
+
+        case 'empty_trash':
+            if (!is_admin($u)) {
+                json_err('forbidden', 403);
+            }
+            if ((string)($in['confirm'] ?? '') !== 'DELETE') {
+                json_err('confirmation_required', 422);
+            }
+            $total = 0;
+            do { // in batches, so a huge Trash never holds long locks
+                $batch = q('SELECT id FROM conversations WHERE deleted_at IS NOT NULL ORDER BY id LIMIT 500')->fetchAll(PDO::FETCH_COLUMN);
+                if ($batch) {
+                    q('DELETE FROM conversations WHERE id IN (' . in_placeholders($batch) . ') AND deleted_at IS NOT NULL', $batch);
+                    $total += count($batch);
+                }
+            } while (count($batch) === 500);
+            if ($total) {
+                audit($u, 'purge', 'trash', "Emptied the Trash: $total conversations");
+            }
+            json_ok(['done' => $total]);
 
         case 'restore_conversation':
             if (!is_admin($u)) {

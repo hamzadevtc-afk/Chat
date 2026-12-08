@@ -76,3 +76,15 @@ IP look-ups (`includes/visitor.php`) run after the visitor's response, only for 
 Multipart form with a file field `image` (PNG, JPEG, GIF or WebP, max 5 MB) and the `X-CSRF-Token` header.
 Returns `{ok:true, url, width, height}`; the picture is redrawn at most 256 × 256 and served from `api/image.php?i=<token>`
 (cached for a year). Errors: `403 forbidden`, `413 too_large`, `422 not_an_image`, `422 no_file`.
+
+### Ownership on open
+`messages` with `claim=1` (sent by the dashboard when a chat is opened) makes the caller the owner of an open, unassigned chat. Atomic; needs the `X-CSRF-Token` header. Logged as the `claimed` event.
+
+### `bulk` (POST, admins only)
+`op` = `trash` | `restore` | `purge`, `ids` = comma-separated conversation ids (max 500). `purge` also needs `confirm=DELETE` and only removes chats already in the Trash. Returns `{done, skipped, retention_days}`.
+
+### `empty_trash` (POST, admins only)
+`confirm=DELETE`. Permanently deletes every conversation in the Trash. Returns `{done}`.
+
+### Export: `GET /admin/export.php`
+`ids` (comma-separated, max 500), `format` = `txt` | `csv`, `tz` = IANA time zone (default UTC). Downloads a transcript (txt) or one row per message (csv, UTF-8 with BOM; cells that start with = + - @ are prefixed with ' so spreadsheets never run them as formulas). Only chats in your projects; trashed chats only for admins. Recorded in the audit log.
