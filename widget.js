@@ -368,7 +368,7 @@
 
   /* ---------- DOM ---------- */
   var grAv, grName, grSub, grBadge, lDot, aoTimer = 0;
-  var host, wrap, launcher, badge, lbl, gr, grText, panel, hdr, logo, title, stText, sub, nt, off, body, ldBtn, welcome, awayB, list, typing, pre, preIntro, preBtn, preF = {}, preErr, ftEl, preSent = false, form, fTitle, fName, fEmail, fErr, fSkip, ta, sendBtn, userCss;
+  var host, wrap, launcher, badge, lbl, gr, grText, panel, hdr, logo, title, stRow, stText, sub, nt, off, body, ldBtn, welcome, awayB, list, typing, pre, preIntro, preBtn, preF = {}, preErr, ftEl, preSent = false, form, fTitle, fName, fEmail, fErr, fSkip, ta, sendBtn, userCss;
 
   function build() {
     host = document.createElement('lc-chat-widget');
@@ -385,9 +385,9 @@
     logo.setAttribute('aria-hidden', 'true');
     var ht = h('div', 'ht', hdr);
     title = h('div', 'tt', ht);
-    var st = h('div', 'st', ht);
-    h('span', 'dot', st);
-    stText = h('span', '', st);
+    stRow = h('div', 'st', ht);
+    h('span', 'dot', stRow);
+    stText = h('span', '', stRow);
     sub = h('div', 'sub', ht);
     var x = h('button', 'x', hdr);
     x.type = 'button';
@@ -586,6 +586,8 @@
     wrap.classList.toggle('away', !online);
     if (lDot) lDot.hidden = isOpen || C.launcher_status === 'off' || (C.launcher_status === 'online' && !online);
     stText.textContent = online ? C.online_title : C.away_title;
+    // No status text: hide the line, so the avatar's own dot is the only one in the header.
+    stRow.hidden = !stText.textContent.trim();
     gr.classList.toggle('away', !online);
     grSub.textContent = online ? C.online_title : C.away_title;
     awayB.hidden = online || !C.away_message;
