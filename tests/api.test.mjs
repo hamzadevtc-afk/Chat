@@ -26,7 +26,7 @@ after(() => {
 
 /* ---------------- install + schema ---------------- */
 test('installer ran migrations to the latest schema', () => {
-  assert.equal(one(E.cfg, "SELECT value FROM settings WHERE name='schema_version'").value, '11');
+  assert.equal(one(E.cfg, "SELECT value FROM settings WHERE name='schema_version'").value, '12');
   for (const t of ['conversation_events', 'conversation_viewers', 'audit_log']) {
     assert.equal(sql(E.cfg, `SHOW TABLES LIKE '${t}'`).length, 1, t);
   }
@@ -701,7 +701,7 @@ test('an existing v1 database upgrades itself on the first request, idempotently
     assert.equal(p.json.messages.length, 1, 'system line is no longer shown to the visitor');
     const ev = one(cfg, "SELECT type, actor_name FROM conversation_events WHERE conversation_id=1");
     assert.deepEqual([ev.type, ev.actor_name], ['closed', 'Old Agent']);
-    assert.equal(one(cfg, "SELECT value FROM settings WHERE name='schema_version'").value, '11');
+    assert.equal(one(cfg, "SELECT value FROM settings WHERE name='schema_version'").value, '12');
     assert.equal(one(cfg, "SELECT COUNT(*) n FROM leads WHERE email = 'old@lead.example' AND name = 'Old Lead'").n, 1, 'existing chats with details become leads');
     assert.equal(+one(cfg, 'SELECT last_visitor_message_id x FROM conversations WHERE id=1').x, 1);
     // run the migration again from scratch: no errors, no duplicate indexes
@@ -1273,58 +1273,62 @@ test('project page shows the Availability options and the working-hours editor',
 /* ---------------- form before the chat + presence light ---------------- */
 test('form before the chat: required fields, chat created on submit, card for agents, nothing gets in without it', async () => {
   const setTheme = (patch) => sql(E.cfg, `UPDATE projects SET theme_json = JSON_SET(COALESCE(theme_json,'{}'), ${Object.entries(patch).map(([k, v]) => `'$.${k}', '${v}'`).join(', ')}) WHERE id = ${E.pj.Alpha}`);
-  setTheme({ prechat: 'on', prechat_phone: 'required', prechat_topic: 'required', prechat_topics: 'Orthodontics\\nBilling', prechat_topic_label: 'Department' });
+  setTheme({ prechat: 'on', prechat_phone: 'required', prechat_practice: 'required', prechat_practice_label: 'Clinic name' });
   try {
     const v = new Visitor(base, E.keys.Alpha, ORIGIN, '10.17.0.1');
     const cfg = (await v.call('config')).json;
     assert.equal(cfg.config.prechat, 'on');
-    assert.equal(cfg.config.prechat_topic_label, 'Department');
+    assert.equal(cfg.config.prechat_practice_label, 'Clinic name');
+    assert.equal(cfg.config.prechat_topics, undefined, 'no drop-down choices any more');
 
     // A plain message can't start a chat while the form is on.
     let r = await v.send('hello', { pass: cfg.pass });
     assert.equal(r.status, 422); assert.equal(r.json.error, 'form_required');
 
     // Every field checked on the server, with an answer per field.
-    r = await v.send('', { pass: cfg.pass, form: '1', name: '', email: 'nope', phone: '12', topic: 'Hacking' });
+    r = await v.send('', { pass: cfg.pass, form: '1', name: '', email: 'nope', phone: '12', practice: '' });
     assert.equal(r.json.error, 'invalid_form');
-    assert.deepEqual(r.json.fields, { name: 'required', email: 'invalid', phone: 'invalid', topic: 'invalid' });
-    r = await v.send('', { pass: cfg.pass, form: '1', name: 'Mia Lopez', email: 'mia@example.test', phone: '', topic: '' });
-    assert.deepEqual(r.json.fields, { phone: 'required', topic: 'required' });
+    assert.deepEqual(r.json.fields, { name: 'required', email: 'invalid', phone: 'invalid', practice: 'required' });
+    r = await v.send('', { pass: cfg.pass, form: '1', name: 'Mia Lopez', email: 'mia@example.test', phone: '', practice: '   ' });
+    assert.deepEqual(r.json.fields, { phone: 'required', practice: 'required' });
 
-    r = await v.send('', { pass: cfg.pass, form: '1', name: 'Mia Lopez', email: 'Mia@Example.test', phone: '+1 (555) 010-2030', topic: 'Billing', client_id: 'formclient01' });
+    r = await v.send('', { pass: cfg.pass, form: '1', name: 'Mia Lopez', email: 'Mia@Example.test', phone: '+1 (555) 010-2030', practice: 'Bright Smile Dental', topic: 'Billing', client_id: 'formclient01' });
     assert.equal(r.json.ok, true, JSON.stringify(r.json));
     assert.equal(r.json.message.kind, 'form');
     const cid = +one(E.cfg, `SELECT id FROM conversations WHERE visitor_token = '${v.token}'`).id;
-    const row = one(E.cfg, `SELECT visitor_name, visitor_email, visitor_phone, visitor_topic, widget_open FROM conversations WHERE id = ${cid}`);
-    assert.deepEqual(row, { visitor_name: 'Mia Lopez', visitor_email: 'mia@example.test', visitor_phone: '+1 (555) 010-2030', visitor_topic: 'Billing', widget_open: 1 });
+    const row = one(E.cfg, `SELECT visitor_name, visitor_email, visitor_phone, visitor_practice, visitor_topic, widget_open FROM conversations WHERE id = ${cid}`);
+    assert.deepEqual(row, { visitor_name: 'Mia Lopez', visitor_email: 'mia@example.test', visitor_phone: '+1 (555) 010-2030', visitor_practice: 'Bright Smile Dental', visitor_topic: null, widget_open: 1 }, 'typed practice name stored; an old-style topic is ignored');
 
     // The visitor sees it again after a reload; the team sees a card, the phone, the topic, the green light.
     const p = await v.poll();
     assert.equal(p.json.messages[0].kind, 'form');
-    assert.match(p.json.messages[0].body, /^Name: Mia Lopez\nEmail: mia@example.test\nPhone: \+1 \(555\) 010-2030\nDepartment: Billing$/);
+    assert.match(p.json.messages[0].body, /^Name: Mia Lopez\nEmail: mia@example.test\nPhone: \+1 \(555\) 010-2030\nClinic name: Bright Smile Dental$/);
     const d = await admin.api('messages', { conversation_id: cid });
     assert.equal(d.json.messages[0].kind, 'form');
     assert.equal(d.json.conversation.visitor_phone, '+1 (555) 010-2030');
-    assert.equal(d.json.conversation.topic, 'Billing');
-    assert.equal(d.json.conversation.topic_label, 'Department');
+    assert.equal(d.json.conversation.practice, 'Bright Smile Dental');
+    assert.equal(d.json.conversation.practice_label, 'Clinic name');
     const list = await admin.api('conversations', { status: 'all' });
     const item = list.json.conversations.find(c => c.id === cid);
-    assert.equal(item.topic, 'Billing');
+    assert.equal(item.practice, 'Bright Smile Dental');
+    assert.match(item.preview, /Bright Smile Dental/);
     assert.match(item.preview, /form/i);
 
     // Once in the chat, ordinary messages flow.
     r = await v.send('Do you take my insurance?');
     assert.equal(r.json.ok, true);
     // Optional / hidden fields.
-    setTheme({ prechat_phone: 'hidden', prechat_topic: 'optional' });
+    setTheme({ prechat_phone: 'hidden', prechat_practice: 'hidden' });
     const w = new Visitor(base, E.keys.Alpha, ORIGIN, '10.17.0.2');
-    r = await w.send('', { form: '1', name: 'Noor', email: 'noor@example.test', phone: '555 123 4567', topic: '' });
+    r = await w.send('', { form: '1', name: 'Noor', email: 'noor@example.test', phone: '555 123 4567', practice: 'Should Not Store' });
     assert.equal(r.json.ok, true);
     assert.equal(one(E.cfg, `SELECT visitor_phone FROM conversations WHERE visitor_token = '${w.token}'`).visitor_phone, null, 'a hidden field is never stored');
+    assert.equal(one(E.cfg, `SELECT visitor_practice FROM conversations WHERE visitor_token = '${w.token}'`).visitor_practice, null);
 
-    // Export carries phone and topic.
+    // Export carries phone and practice name.
     const csv = await admin.req(`/admin/export.php?format=csv&ids=${cid}`);
-    assert.match(csv.text, /"Visitor phone",Speciality/);
+    assert.match(csv.text, /"Visitor phone","Practice name",Speciality/);
+    assert.match(csv.text, /Bright Smile Dental/);
     assert.match(csv.text, /\+1 \(555\) 010-2030/);
   } finally {
     setTheme({ prechat: 'off' });
@@ -1478,9 +1482,9 @@ test('live visitors: one project at a time; never another team\'s', async () => 
 
 test('leads sheet: per project, search, dates, CSV; other teams left out; leads stay when the chat is deleted', async () => {
   const v = new Visitor(base, E.keys.Alpha, ORIGIN, '10.20.0.1');
-  sql(E.cfg, `UPDATE projects SET theme_json = JSON_SET(COALESCE(theme_json,'{}'), '$.prechat', 'on', '$.prechat_phone', 'optional') WHERE id = ${E.pj.Alpha}`);
+  sql(E.cfg, `UPDATE projects SET theme_json = JSON_SET(COALESCE(theme_json,'{}'), '$.prechat', 'on', '$.prechat_phone', 'optional', '$.prechat_practice', 'optional') WHERE id = ${E.pj.Alpha}`);
   try {
-    const r = await v.send('', { form: '1', name: 'Leah Lead', email: 'leah@lead.example', phone: '+44 20 7946 0001', topic: 'Billing' });
+    const r = await v.send('', { form: '1', name: 'Leah Lead', email: 'leah@lead.example', phone: '+44 20 7946 0001', practice: 'Leah Dental Care' });
     assert.equal(r.json.ok, true, JSON.stringify(r.json));
     assert.equal(r.json.ok, true);
   } finally {
@@ -1491,6 +1495,10 @@ test('leads sheet: per project, search, dates, CSV; other teams left out; leads 
   assert.match(p.text, /Leah Lead/);
   assert.match(p.text, /leah@lead\.example/);
   assert.match(p.text, /\+44 20 7946 0001/);
+  assert.match(p.text, /Leah Dental Care/);
+  assert.match(p.text, /<th scope="col">(Practice name|Clinic name)<\/th>/, 'the column uses the field name set on the project');
+  p = await sam.page(`/admin/leads.php?project=${E.pj.Alpha}&q=dental+care`);
+  assert.match(p.text, /Leah Lead/, 'search finds the practice name');
   p = await sam.page(`/admin/leads.php?project=${E.pj.Alpha}&q=nobody-matches-this`);
   assert.doesNotMatch(p.text, /Leah Lead/);
   p = await sam.page(`/admin/leads.php?project=${E.pj.Alpha}&from=2000-01-01&to=2000-01-02`);
@@ -1498,7 +1506,7 @@ test('leads sheet: per project, search, dates, CSV; other teams left out; leads 
   const csv = await sam.req(`/admin/leads.php?project=${E.pj.Alpha}&format=csv&q=leah`);
   assert.match(csv.headers.get('content-disposition'), /leads-Alpha-/);
   assert.match(csv.text, /Name,Email,Phone/);
-  assert.match(csv.text, /"Leah Lead",leah@lead\.example,"'\+44 20 7946 0001",Billing/);
+  assert.match(csv.text, /"Leah Lead",leah@lead\.example,"'\+44 20 7946 0001","Leah Dental Care",,/);
   // Olly (Beta only) can't see Alpha's leads: he gets his own project instead.
   p = await olly.page(`/admin/leads.php?project=${E.pj.Alpha}`);
   assert.doesNotMatch(p.text, /Leah Lead/);
@@ -1518,7 +1526,7 @@ test('leads sheet: per project, search, dates, CSV; other teams left out; leads 
   assert.match(p.text, /Chat deleted/);
   assert.doesNotMatch(p.text, new RegExp(`inbox\\.php\\?c=${cid}"`));
   const csv2 = await sam.req(`/admin/leads.php?project=${E.pj.Alpha}&format=csv&q=leah`);
-  assert.match(csv2.text, /"Leah Lead",leah@lead\.example,"'\+44 20 7946 0001",Billing,.*Chat deleted/);
+  assert.match(csv2.text, /"Leah Lead",leah@lead\.example,"'\+44 20 7946 0001","Leah Dental Care",,.*Chat deleted/);
   // An email given later (no form) becomes a lead too, and survives Empty Trash.
   const v2 = new Visitor(base, E.keys.Alpha, ORIGIN, '10.20.0.2');
   assert.equal((await v2.send('hello there', { name: '', email: '' })).json.ok, true);

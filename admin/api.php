@@ -108,6 +108,8 @@ function conversation_out(array $c, array $u): array
         'visitor_phone'    => $c['visitor_phone'] ?? null,
         'topic'            => $c['visitor_topic'] ?? null,
         'topic_label'      => topic_label($c['project_theme'] ?? null),
+        'practice'         => $c['visitor_practice'] ?? null,
+        'practice_label'   => practice_label($c['project_theme'] ?? null),
         'presence'         => visitor_presence($c),
         'page_url'         => $c['page_url'],
         'referrer'         => $c['referrer'],
@@ -290,7 +292,7 @@ try {
             $rows = q('SELECT c.id, c.project_id, c.visitor_name, c.visitor_email, c.status, c.unread_for_agent, c.last_message_at,
                               c.assigned_user_id, c.deleted_at, c.deleted_by, ua.name AS assigned_to, ud.name AS deleted_by_name,
                               p.name AS project_name, p.brand_color,
-                              c.visitor_topic, c.visitor_seen_at, c.widget_open, c.visitor_left_at,
+                              c.visitor_topic, c.visitor_practice, c.visitor_seen_at, c.widget_open, c.visitor_left_at,
                               lm.body AS preview, lm.sender AS preview_sender, lm.kind AS preview_kind
                        FROM conversations c
                        JOIN projects p ON p.id = c.project_id
@@ -314,8 +316,9 @@ try {
                     'visitor_email'   => $r['visitor_email'],
                     'status'          => $r['status'],
                     'unread'          => (int)$r['unread_for_agent'],
-                    'preview'         => $r['preview_kind'] === 'form' ? 'Filled in the form' . ($r['visitor_topic'] ? ' · ' . $r['visitor_topic'] : '') : mb_substr((string)$r['preview'], 0, 140),
+                    'preview'         => $r['preview_kind'] === 'form' ? 'Filled in the form' . (($r['visitor_practice'] ?: $r['visitor_topic']) ? ' · ' . ($r['visitor_practice'] ?: $r['visitor_topic']) : '') : mb_substr((string)$r['preview'], 0, 140),
                     'topic'           => $r['visitor_topic'],
+                    'practice'        => $r['visitor_practice'],
                     'presence'        => visitor_presence($r),
                     'preview_sender'  => $r['preview_sender'],
                     'last_message_at' => iso($r['last_message_at']),
@@ -924,7 +927,15 @@ try {
     json_err('server_error', 500);
 }
 
-/** The project's name for the speciality question ("Speciality", "Department"...). */
+/** The project's name for the practice question ("Practice name", "Clinic"...). */
+function practice_label(?string $themeJson): string
+{
+    $t = json_decode((string)$themeJson, true);
+    $l = is_array($t) ? trim((string)($t['prechat_practice_label'] ?? '')) : '';
+    return $l !== '' ? $l : 'Practice name';
+}
+
+/** The name of the old speciality question, for chats from before the practice name field. */
 function topic_label(?string $themeJson): string
 {
     $t = json_decode((string)$themeJson, true);

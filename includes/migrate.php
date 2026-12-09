@@ -8,7 +8,7 @@
  */
 declare(strict_types=1);
 
-const SCHEMA_VERSION = 11;
+const SCHEMA_VERSION = 12;
 
 /**
  * Called on every request: one primary-key lookup. (No file cache: a cached
@@ -109,6 +109,10 @@ function migrate(): void
         if ($v < 11) {
             migrate_v11();
             q("INSERT INTO settings (name, value) VALUES ('schema_version', '11') ON DUPLICATE KEY UPDATE value = '11'");
+        }
+        if ($v < 12) {
+            migrate_v12();
+            q("INSERT INTO settings (name, value) VALUES ('schema_version', '12') ON DUPLICATE KEY UPDATE value = '12'");
         }
     } finally {
         $pdo->query("SELECT RELEASE_LOCK('lc_migrate')");
@@ -427,10 +431,22 @@ function migrate_v11(): void
         FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE,
         FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE SET NULL
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
+    migrate_v12(); // the practice name columns, which lead_sync() reads
     // Every chat that already has details becomes a lead, including chats in the Trash.
     $ids = q("SELECT id FROM conversations WHERE (visitor_email IS NOT NULL AND visitor_email <> '') OR (visitor_phone IS NOT NULL AND visitor_phone <> '') ORDER BY id")
         ->fetchAll(PDO::FETCH_COLUMN);
     foreach ($ids as $id) {
         lead_sync((int)$id);
+    }
+}
+
+/** v12: the form asks for a practice name (typed by the visitor) instead of a speciality drop-down. */
+function migrate_v12(): void
+{
+    if (!column_exists('conversations', 'visitor_practice')) {
+        db()->exec('ALTER TABLE conversations ADD COLUMN visitor_practice VARCHAR(150) NULL AFTER visitor_topic');
+    }
+    if (!column_exists('leads', 'practice')) {
+        db()->exec('ALTER TABLE leads ADD COLUMN practice VARCHAR(150) NULL AFTER topic');
     }
 }

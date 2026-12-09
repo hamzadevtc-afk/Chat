@@ -1500,7 +1500,8 @@
       stp.appendChild(document.createTextNode(c.deleted_at ? 'In trash' : c.status));
       if (c.visitor_email) el('span', '', c.visitor_email, V.sub);
       if (c.visitor_phone) { var ph = el('a', 'hd-tel', c.visitor_phone, V.sub); ph.href = 'tel:' + c.visitor_phone.replace(/[^\d+]/g, ''); ph.title = 'Call ' + c.visitor_phone; }
-      if (c.topic) el('span', 'pill xs topic', c.topic, V.sub).title = 'Chose this in the form';
+      if (c.practice) el('span', 'pill xs topic', c.practice, V.sub).title = (c.practice_label || 'Practice name') + ' (from the form)';
+      else if (c.topic) el('span', 'pill xs topic', c.topic, V.sub).title = 'Chose this in the form';
       if (!c.deleted_at) { var hp = el('span', 'hd-pres', null, V.sub); presDot(el('i', 'pres', null, hp), c.presence, null, true); el('span', '', PRES[c.presence] ? PRES[c.presence][0] : '', hp); hp.title = PRES[c.presence] ? PRES[c.presence][1] : ''; }
 
       V.actions.textContent = '';
@@ -1560,7 +1561,7 @@
     function renderInfo(c) {
       var v = c.visitor || {}, info = v.info || null, ip = v.ip || null, tr = c.trust || { level: 'ok', reasons: [] };
       // The panel is redrawn on every poll only when something in it changed; scroll and open sections stay.
-      var sig = JSON.stringify([c.id, c.visitor_name, c.visitor_email, c.visitor_phone, c.topic, c.presence, c.status, v, tr, Math.floor(Date.now() / 30000)]);
+      var sig = JSON.stringify([c.id, c.visitor_name, c.visitor_email, c.visitor_phone, c.topic, c.practice, c.presence, c.status, v, tr, Math.floor(Date.now() / 30000)]);
       if (sig === infoSig && V.info.firstChild) return;
       infoSig = sig;
       var keepScroll = V.info.scrollTop;
@@ -1576,6 +1577,7 @@
         if (v.disposable) el('span', 'tag warn', 'throwaway email', em);
       }
       if (c.visitor_phone) { var tel = el('a', 'vp-sub vp-tel', c.visitor_phone, top); tel.href = 'tel:' + c.visitor_phone.replace(/[^\d+]/g, ''); }
+      if (c.practice) el('div', 'vp-sub', (c.practice_label || 'Practice name') + ': ' + c.practice, top);
       if (c.topic) el('div', 'vp-sub', (c.topic_label || 'Speciality') + ': ' + c.topic, top);
       var pr = PRES[c.presence] || PRES.left;
       var live = el('div', 'vp-live ' + (c.presence || 'left'), null, top);

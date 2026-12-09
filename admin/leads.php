@@ -32,7 +32,7 @@ try {
 } catch (Throwable $e) {
     $tz = new DateTimeZone('UTC');
 }
-$topicLabel = ($settings['prechat_topic_label'] ?? '') ?: 'Speciality';
+$practiceLabel = ($settings['prechat_practice_label'] ?? '') ?: 'Practice name';
 
 $search = trim((string)($_GET['q'] ?? ''));
 $from = preg_match('/^\d{4}-\d{2}-\d{2}$/', (string)($_GET['from'] ?? '')) ? (string)$_GET['from'] : '';
@@ -43,9 +43,9 @@ $page = max(1, (int)($_GET['p'] ?? 1));
 $where = ['l.project_id = ?'];
 $args = [$pid];
 if ($search !== '') {
-    $where[] = '(l.name LIKE ? OR l.email LIKE ? OR l.phone LIKE ? OR l.topic LIKE ?)';
+    $where[] = '(l.name LIKE ? OR l.email LIKE ? OR l.phone LIKE ? OR l.practice LIKE ? OR l.topic LIKE ?)';
     $like = '%' . addcslashes($search, '%_\\') . '%';
-    array_push($args, $like, $like, $like, $like);
+    array_push($args, $like, $like, $like, $like, $like);
 }
 // Dates are days in the project's time zone.
 $utc = fn(string $d, string $t) => (new DateTime($d . ' ' . $t, $tz))->setTimezone(new DateTimeZone('UTC'))->format('Y-m-d H:i:s');
@@ -90,10 +90,10 @@ if ($csv) {
     header('X-Content-Type-Options: nosniff');
     $out = fopen('php://output', 'w');
     fwrite($out, "\xEF\xBB\xBF");
-    fputcsv($out, ['Date (' . $tz->getName() . ')', 'Name', 'Email', 'Phone', $topicLabel, 'Came from', 'Page', 'Location', 'Chat status', 'Assigned to', 'Chat']);
+    fputcsv($out, ['Date (' . $tz->getName() . ')', 'Name', 'Email', 'Phone', $practiceLabel, 'Speciality', 'Came from', 'Page', 'Location', 'Chat status', 'Assigned to', 'Chat']);
     foreach ($rows as $r) {
         fputcsv($out, array_map($cell, [$when($r['created_at']), (string)$r['name'], (string)$r['email'], (string)$r['phone'],
-            (string)$r['topic'], (string)$r['source'], (string)$r['page_url'], (string)$r['location'], $chatText($r), (string)$r['assigned_name'],
+            (string)$r['practice'], (string)$r['topic'], (string)$r['source'], (string)$r['page_url'], (string)$r['location'], $chatText($r), (string)$r['assigned_name'],
             $r['conv_id'] ? '#' . $r['conv_id'] : '']));
     }
     fclose($out);
@@ -125,7 +125,7 @@ layout_start('Leads', 'leads', $u, 'page-leads');
     </select>
   </label>
   <label class="lf grow"><span>Search</span>
-    <input type="search" name="q" value="<?= e($search) ?>" placeholder="Name, email, phone or <?= e(mb_strtolower($topicLabel)) ?>">
+    <input type="search" name="q" value="<?= e($search) ?>" placeholder="Name, email, phone or <?= e(mb_strtolower($practiceLabel)) ?>">
   </label>
   <label class="lf"><span>From</span><input type="date" name="from" value="<?= e($from) ?>"></label>
   <label class="lf"><span>To</span><input type="date" name="to" value="<?= e($to) ?>"></label>
@@ -144,7 +144,7 @@ layout_start('Leads', 'leads', $u, 'page-leads');
     <table class="table leads-table">
       <thead><tr>
         <th scope="col">Date</th><th scope="col">Name</th><th scope="col">Email</th><th scope="col">Phone</th>
-        <th scope="col"><?= e($topicLabel) ?></th><th scope="col">Came from</th><th scope="col">Page</th><th scope="col">Location</th><th scope="col">Chat</th>
+        <th scope="col"><?= e($practiceLabel) ?></th><th scope="col">Came from</th><th scope="col">Page</th><th scope="col">Location</th><th scope="col">Chat</th>
       </tr></thead>
       <tbody>
       <?php foreach ($rows as $r): ?>
@@ -153,7 +153,8 @@ layout_start('Leads', 'leads', $u, 'page-leads');
           <td><strong><?= e((string)$r['name']) ?: '<span class="muted">—</span>' ?></strong></td>
           <td><?= $r['email'] ? '<a href="mailto:' . e($r['email']) . '">' . e($r['email']) . '</a>' : '<span class="muted">—</span>' ?></td>
           <td class="nowrap"><?= $r['phone'] ? '<a href="tel:' . e(preg_replace('/[^\d+]/', '', $r['phone'])) . '">' . e($r['phone']) . '</a>' : '<span class="muted">—</span>' ?></td>
-          <td><?= $r['topic'] ? '<span class="pill xs topic">' . e($r['topic']) . '</span>' : '<span class="muted">—</span>' ?></td>
+          <td><?= $r['practice'] ? e($r['practice']) : ($r['topic'] ? '' : '<span class="muted">—</span>') ?>
+            <?php if ($r['topic']): // chats from before the practice name field ?><small class="muted d-block">Speciality: <?= e($r['topic']) ?></small><?php endif; ?></td>
           <td><?= e((string)$r['source']) ?: '<span class="muted">—</span>' ?></td>
           <td class="leads-page"><?= $r['page_url'] ? '<a href="' . e($r['page_url']) . '" target="_blank" rel="noopener noreferrer" title="' . e($r['page_url']) . '">' . e($pagePath($r['page_url'])) . '</a>' : '' ?></td>
           <td><?= e((string)$r['location']) ?: '<span class="muted">—</span>' ?></td>

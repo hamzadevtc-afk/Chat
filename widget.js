@@ -799,7 +799,7 @@
       l.htmlFor = id;
       var el = h(type === 'select' ? 'select' : 'input', '', f);
       el.id = id; el.name = k;
-      if (type !== 'select') { el.type = type; el.autocomplete = auto; el.maxLength = k === 'phone' ? 25 : k === 'email' ? 190 : 100; }
+      if (type !== 'select') { el.type = type; el.autocomplete = auto; el.maxLength = k === 'phone' ? 25 : k === 'email' ? 190 : k === 'practice' ? 150 : 100; }
       if (k === 'phone') el.inputMode = 'tel';
       var e = h('div', 'fe', f);
       e.id = id + '-e'; e.hidden = true;
@@ -811,7 +811,7 @@
     field('name', 'Name', 'text', 'name');
     field('email', 'Email', 'email', 'email');
     field('phone', 'Phone', 'tel', 'tel');
-    field('topic', '', 'select');
+    field('practice', '', 'text', 'organization');
     preErr = h('div', 'fe', pre);
     preErr.setAttribute('role', 'alert');
     preBtn = h('button', 'btn', pre);
@@ -820,11 +820,7 @@
   }
   function preMode(k) { // 'required' | 'optional' | 'hidden'
     if (k === 'name' || k === 'email') return 'required';
-    if (k === 'topic' && !preTopics().length) return 'hidden';
     return C['prechat_' + k] || 'optional';
-  }
-  function preTopics() {
-    return String(C.prechat_topics || '').split(/\r?\n/).map(function (t) { return t.trim(); }).filter(function (t, i, a) { return t && a.indexOf(t) === i; });
   }
   function preActive() { return !!C && C.prechat === 'on' && !token && !preSent && !invite; } // an agent's invite is answered directly
   function renderPre() {
@@ -836,8 +832,8 @@
     if (!on) return;
     preIntro.textContent = C.prechat_intro || '';
     preIntro.hidden = !C.prechat_intro;
-    preF.topic.name = C.prechat_topic_label || 'Speciality';
-    ['name', 'email', 'phone', 'topic'].forEach(function (k) {
+    preF.practice.name = C.prechat_practice_label || 'Practice name';
+    ['name', 'email', 'phone', 'practice'].forEach(function (k) {
       var f = preF[k], m = preMode(k);
       f.wrap.hidden = m === 'hidden';
       f.label.textContent = f.name + ' ';
@@ -845,24 +841,18 @@
       f.el.required = m === 'required';
       f.el.setAttribute('aria-required', m === 'required' ? 'true' : 'false');
     });
-    var sel = preF.topic.el, cur = sel.value, opts = preTopics();
-    sel.textContent = '';
-    var ph = h('option', '', sel, 'Choose ' + (/^[aeiou]/i.test(preF.topic.name) ? 'an ' : 'a ') + preF.topic.name.toLowerCase() + '…');
-    ph.value = '';
-    opts.forEach(function (t) { h('option', '', sel, t).value = t; });
-    sel.value = opts.indexOf(cur) >= 0 ? cur : '';
     if (!preF.name.el.value && vName) preF.name.el.value = vName;
     if (!preF.email.el.value && vEmail) preF.email.el.value = vEmail;
     if (!preBtn.disabled) preBtn.textContent = C.prechat_button || 'Start chat';
   }
   var FIELD_MSG = {
     required: function (n) { return 'Please enter your ' + n.toLowerCase() + '.'; },
-    invalid: function (n, k) { return k === 'email' ? 'Please enter a valid email, like name@example.com.' : k === 'phone' ? 'Please enter a valid phone number.' : 'Please choose from the list.'; }
+    invalid: function (n, k) { return k === 'email' ? 'Please enter a valid email, like name@example.com.' : k === 'phone' ? 'Please enter a valid phone number.' : 'Please check this.'; }
   };
   function fieldErr(k, code) {
     var f = preF[k];
     if (!f) return;
-    var msg = code ? (k === 'topic' && code === 'required' ? 'Please choose a ' + f.name.toLowerCase() + '.' : FIELD_MSG[code] ? FIELD_MSG[code](f.name, k) : code) : '';
+    var msg = code ? (FIELD_MSG[code] ? FIELD_MSG[code](f.name, k) : code) : '';
     f.err.textContent = msg;
     f.err.hidden = !msg;
     f.el.setAttribute('aria-invalid', msg ? 'true' : 'false');
@@ -872,7 +862,7 @@
       name: preF.name.el.value.trim().slice(0, 100),
       email: preF.email.el.value.trim().slice(0, 190),
       phone: preMode('phone') === 'hidden' ? '' : preF.phone.el.value.trim().slice(0, 25),
-      topic: preMode('topic') === 'hidden' ? '' : preF.topic.el.value
+      practice: preMode('practice') === 'hidden' ? '' : preF.practice.el.value.trim().slice(0, 150)
     };
   }
   function preCheck(v) {
@@ -882,12 +872,12 @@
     else if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v.email)) bad.email = 'invalid';
     if (!v.phone && preMode('phone') === 'required') bad.phone = 'required';
     else if (v.phone && (!/^\+?[0-9 ()\-.]{6,25}$/.test(v.phone) || v.phone.replace(/\D/g, '').length < 6)) bad.phone = 'invalid';
-    if (!v.topic && preMode('topic') === 'required') bad.topic = 'required';
+    if (!v.practice && preMode('practice') === 'required') bad.practice = 'required';
     return bad;
   }
   function showPreErrors(bad) {
     var first = null;
-    ['name', 'email', 'phone', 'topic'].forEach(function (k) { fieldErr(k, bad[k] || ''); if (bad[k] && !first) first = preF[k].el; });
+    ['name', 'email', 'phone', 'practice'].forEach(function (k) { fieldErr(k, bad[k] || ''); if (bad[k] && !first) first = preF[k].el; });
     if (first) first.focus();
     return !!first;
   }
@@ -911,7 +901,7 @@
         return cfToken(function (t) { cf = t; preBusy(true); go(); });
       }
       req('send', {
-        token: token || '', form: '1', vid: VID, name: v.name, email: v.email, phone: v.phone, topic: v.topic, client_id: id,
+        token: token || '', form: '1', vid: VID, name: v.name, email: v.email, phone: v.phone, practice: v.practice, client_id: id,
         page_url: location.href.slice(0, 1000), referrer: document.referrer.slice(0, 1000),
         pass: PASS || null, cf: CF_KEY ? cf : null, hp: hpField ? hpField.value : '', info: J.info(true)
       }, function (err, j) {
@@ -953,7 +943,7 @@
   function preBody(v) {
     var l = ['Name: ' + v.name, 'Email: ' + v.email];
     if (v.phone) l.push('Phone: ' + v.phone);
-    if (v.topic) l.push((C.prechat_topic_label || 'Speciality') + ': ' + v.topic);
+    if (v.practice) l.push((C.prechat_practice_label || 'Practice name') + ': ' + v.practice);
     return l.join('\n');
   }
   /* The form's answers as a tidy card, then the "bringing someone in" note while the team is online. */

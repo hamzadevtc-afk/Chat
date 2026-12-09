@@ -87,7 +87,7 @@ Messages and phone notifications work the same in every mode. The Online/Away bu
 - **Export**: from a chat's header or a selection, as a text file (easy to read) or a spreadsheet (.csv for Excel / Google Sheets), with times in your time zone. Exports are recorded in the audit log.
 
 ## Form before the chat
-Project → **Form before the chat**: visitors give name and email (phone and a speciality / department drop-down can be required, optional or hidden; you write the choices). Sending the form starts the chat in your inbox at once and shows the visitor a "we're bringing someone in" message you can reword (`{name}` = their first name). Without the form no chat can start, which keeps most spam out.
+Project → **Form before the chat**: visitors give name and email; **phone** and **practice name** (a box the visitor types into, no drop-down) can each be required, optional or hidden, and you can rename the practice name field. Sending the form starts the chat in your inbox at once and shows the visitor a "we're bringing someone in" message you can reword (`{name}` = their first name). Without the form no chat can start, which keeps most spam out.
 
 ## Where the visitor is (green / yellow / red)
 In the inbox list, the chat header and the visitor panel: **green** = their chat box is open, **yellow** = still on your website with the chat closed or the tab in the background, **red** = left the website.
@@ -96,7 +96,7 @@ In the inbox list, the chat header and the visitor panel: **green** = their chat
 **Live visitors** in the menu shows everyone on the chosen project's website now (one project at a time), even people who never start a chat: a radar (rings = time on the site, flags = country) or a list, with the page they're reading, where they came from, device, new or returning. **Invite to chat** pops your message up in their chat box with your name; if they answer, the chat starts with your invite and is yours. Only people on the website right now are shown. Each chat box checks in about every 25 s (60 s in a background tab): one small database row per visitor, **deleted as soon as they leave** (a minute after their last page closes, or 2½ minutes without a check-in), so nothing piles up in the database.
 
 ## Leads
-**Leads** in the menu: one project at a time, everyone who left their details in its chat box (the form, or an email given later), newest first, with phone, speciality, where they came from, the page and their location. Search, pick dates, and **Download sheet (CSV)** for Excel / Google Sheets. **Leads are saved separately from chats:** moving a chat to the Trash, deleting it forever, Empty Trash or the Trash retention never removes its lead (the Chat column then says *In Trash* or *Chat deleted*). Only deleting the whole project removes its leads.
+**Leads** in the menu: one project at a time, everyone who left their details in its chat box (the form, or an email given later), newest first, with phone, practice name, where they came from, the page and their location. Search, pick dates, and **Download sheet (CSV)** for Excel / Google Sheets. **Leads are saved separately from chats:** moving a chat to the Trash, deleting it forever, Empty Trash or the Trash retention never removes its lead (the Chat column then says *In Trash* or *Chat deleted*). Only deleting the whole project removes its leads.
 
 ## Chat box pictures
 

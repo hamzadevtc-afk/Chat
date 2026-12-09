@@ -344,9 +344,9 @@ function action_send(array $project, array $settings): never
                 json_err('email_required', 422);
             }
             $token = random_hex(32);
-            q('INSERT INTO conversations (project_id, visitor_token, visitor_name, visitor_email, visitor_phone, visitor_topic, widget_open, page_url, referrer, ip_address, ip_bucket, user_agent, status, last_message_at, created_at, trust_json)
+            q('INSERT INTO conversations (project_id, visitor_token, visitor_name, visitor_email, visitor_phone, visitor_practice, widget_open, page_url, referrer, ip_address, ip_bucket, user_agent, status, last_message_at, created_at, trust_json)
                VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, \'open\', UTC_TIMESTAMP(), UTC_TIMESTAMP(), ?)',
-                [$pid, $token, $name, $email, $form['phone'] ?? null, $form['topic'] ?? null, $pageUrl, $referrer, $ip, $bucket, $ua, $trust]);
+                [$pid, $token, $name, $email, $form['phone'] ?? null, $form['practice'] ?? null, $pageUrl, $referrer, $ip, $bucket, $ua, $trust]);
             $convId = (int)$pdo->lastInsertId();
             if ($invite) {
                 // The inviter, if they are still on this project's team.
@@ -383,7 +383,7 @@ function action_send(array $project, array $settings): never
         }
 
         if ($form && $conv) {
-            q('UPDATE conversations SET visitor_phone = COALESCE(?, visitor_phone), visitor_topic = COALESCE(?, visitor_topic) WHERE id = ?', [$form['phone'], $form['topic'], $convId]);
+            q('UPDATE conversations SET visitor_phone = COALESCE(?, visitor_phone), visitor_practice = COALESCE(?, visitor_practice) WHERE id = ?', [$form['phone'], $form['practice'], $convId]);
         }
         q("INSERT INTO messages (conversation_id, sender, body, client_id, kind, created_at) VALUES (?, 'visitor', ?, ?, ?, UTC_TIMESTAMP())", [$convId, $body, $clientId, $form ? 'form' : null]);
         $msgId = (int)$pdo->lastInsertId();
@@ -430,27 +430,14 @@ function action_send(array $project, array $settings): never
 
 /* ---------- form before the chat ---------- */
 
-/** The project's choices for the speciality list. */
-function prechat_topics(array $settings): array
-{
-    $out = [];
-    foreach (preg_split('/\R/', (string)$settings['prechat_topics']) as $t) {
-        $t = clean_line($t, 100);
-        if ($t !== '' && !in_array($t, $out, true)) {
-            $out[] = $t;
-        }
-    }
-    return array_slice($out, 0, 50);
-}
-
-/** Checked answers of the form: name, email, phone, topic. Stops with field_errors on a problem. */
+/** Checked answers of the form: name, email, phone, practice. Stops with field_errors on a problem. */
 function prechat_values(array $in, array $settings): array
 {
     $errors = [];
     $name = clean_line($in['name'] ?? '', 100);
     $email = strtolower(trim((string)($in['email'] ?? '')));
     $phone = trim(preg_replace('/\s+/', ' ', (string)($in['phone'] ?? '')) ?? '');
-    $topic = clean_line($in['topic'] ?? '', 100);
+    $practice = clean_line($in['practice'] ?? '', 150);
     if ($name === '') {
         $errors['name'] = 'required';
     }
@@ -467,19 +454,16 @@ function prechat_values(array $in, array $settings): array
     } elseif ($phone !== '' && (!preg_match('/^\+?[0-9 ()\-.]{6,25}$/', $phone) || strlen(preg_replace('/\D/', '', $phone)) < 6)) {
         $errors['phone'] = 'invalid';
     }
-    $topicMode = $settings['prechat_topic'];
-    $topics = prechat_topics($settings);
-    if ($topicMode === 'hidden' || !$topics) {
-        $topic = '';
-    } elseif ($topic === '' && $topicMode === 'required') {
-        $errors['topic'] = 'required';
-    } elseif ($topic !== '' && !in_array($topic, $topics, true)) {
-        $errors['topic'] = 'invalid';
+    $practiceMode = $settings['prechat_practice'];
+    if ($practiceMode === 'hidden') {
+        $practice = '';
+    } elseif ($practice === '' && $practiceMode === 'required') {
+        $errors['practice'] = 'required';
     }
     if ($errors) {
         json_out(['ok' => false, 'error' => 'invalid_form', 'fields' => $errors], 422);
     }
-    return ['name' => $name, 'email' => $email, 'phone' => $phone !== '' ? $phone : null, 'topic' => $topic !== '' ? $topic : null];
+    return ['name' => $name, 'email' => $email, 'phone' => $phone !== '' ? $phone : null, 'practice' => $practice !== '' ? $practice : null];
 }
 
 /** The form as a readable message (what agents see in the inbox, exports and notifications). */
@@ -489,8 +473,8 @@ function prechat_body(array $f, array $settings): string
     if ($f['phone']) {
         $lines[] = 'Phone: ' . $f['phone'];
     }
-    if ($f['topic']) {
-        $lines[] = ($settings['prechat_topic_label'] ?: 'Speciality') . ': ' . $f['topic'];
+    if ($f['practice']) {
+        $lines[] = ($settings['prechat_practice_label'] ?: 'Practice name') . ': ' . $f['practice'];
     }
     return implode("\n", $lines);
 }
