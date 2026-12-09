@@ -364,7 +364,7 @@
     '@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}' +
     '@media(min-width:481px){textarea{font-size:14px;line-height:1.5;height:37px}.form input,.pre input,.pre select{font-size:14px}}' +
     '@media(pointer:coarse){.gr .x{width:36px;height:36px;top:4px;right:4px}.hd .x{width:44px;height:44px}.send{width:44px;height:44px}.cmp{padding:2px 2px 2px 16px}textarea{height:44px;padding:11px 0}}' +
-    '@media(max-width:480px){.m .panel{top:0;right:0;bottom:0;left:0;width:100%;height:100%;max-width:none;border-radius:0;transform:translateY(24px)}.m .panel.show{transform:none}.m.open .launcher,.m.open .lbl{display:none}.m .gr{max-width:calc(100vw - var(--ox)*2 - 8px)}.m .lbl{display:none}}';
+    '@media(max-width:480px){.m .panel{top:0;right:0;bottom:0;left:0;width:100%;height:100%;height:100dvh;max-width:none;border-radius:0;transform:translateY(24px)}.m .panel.show{transform:none}.m.open .launcher,.m.open .lbl{display:none}.m .gr{max-width:calc(100vw - var(--ox)*2 - 8px)}.m .lbl{display:none}}';
 
   /* ---------- DOM ---------- */
   var grAv, grName, grSub, grBadge, lDot, aoTimer = 0;
@@ -662,7 +662,48 @@
     }, Math.max(0, +C.auto_open_delay || 0) * 1000);
   }
 
-  var htmlOverflow = null, closeT = 0, openSent = null;
+  var closeT = 0, openSent = null;
+
+  /* Full-screen on phones. iPhones ignore overflow:hidden on the page, so the page behind is pinned in place
+     (and put back where it was on close), and the chat is fitted to the part of the screen that is really
+     visible (between Safari's bars and above the keyboard), so its header always stays at the top. */
+  var lock = null;
+  function lockPage(on) {
+    var b = document.body, de = document.documentElement;
+    if (on && !lock && b) {
+      lock = { y: window.pageYOffset || de.scrollTop || 0, b: b.getAttribute('style'), h: de.getAttribute('style') };
+      de.style.overflow = 'hidden';
+      b.style.overflow = 'hidden';
+      b.style.position = 'fixed';
+      b.style.top = -lock.y + 'px';
+      b.style.left = '0';
+      b.style.right = '0';
+      b.style.width = '100%';
+    } else if (!on && lock) {
+      var l = lock; lock = null;
+      if (l.b === null) b.removeAttribute('style'); else b.setAttribute('style', l.b);
+      if (l.h === null) de.removeAttribute('style'); else de.setAttribute('style', l.h);
+      var sb = de.style.scrollBehavior; de.style.scrollBehavior = 'auto'; // jump straight back, no smooth scrolling
+      window.scrollTo(0, l.y);
+      de.style.scrollBehavior = sb;
+    }
+  }
+  function fitPanel() {
+    var v = window.visualViewport;
+    if (!panel || PREVIEW || !isOpen || !MOBILE() || !v) { if (panel) { panel.style.top = ''; panel.style.height = ''; panel.style.bottom = ''; } return; }
+    panel.style.top = Math.max(0, v.offsetTop) + 'px';
+    panel.style.bottom = 'auto';
+    panel.style.height = v.height + 'px';
+  }
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener('resize', fitPanel);
+    window.visualViewport.addEventListener('scroll', fitPanel);
+  }
+  window.addEventListener('resize', function () {
+    if (!isOpen || PREVIEW) return;
+    lockPage(MOBILE()); // e.g. a phone turned sideways past the phone width
+    fitPanel();
+  });
   function setOpen(o, focusLauncher, auto) {
     if (o) clearTimeout(aoTimer);
     isOpen = o;
@@ -674,18 +715,20 @@
       panel.hidden = false;
       void panel.offsetWidth; // start the open transition
       panel.classList.add('show');
-      // Full-screen on phones: stop the page behind from scrolling.
-      if (!PREVIEW && MOBILE()) { htmlOverflow = document.documentElement.style.overflow; document.documentElement.style.overflow = 'hidden'; }
+      // Full-screen on phones: the page behind stays still, the chat fills what is visible.
+      if (!PREVIEW && MOBILE()) lockPage(true);
+      fitPanel();
     } else {
       panel.classList.remove('show');
       closeT = setTimeout(function () { panel.hidden = true; }, 220);
-      if (htmlOverflow !== null) { document.documentElement.style.overflow = htmlOverflow; htmlOverflow = null; }
+      lockPage(false);
+      fitPanel();
     }
     renderLauncher();
     if (o) {
       markRead();
       maybeForm();
-      scrollEnd();
+      if (preActive()) body.scrollTop = 0; else scrollEnd(); // the form is read from its top
       if (!MOBILE() && !PREVIEW && !auto) (preActive() ? preF.name.el : ta).focus();
     } else if (focusLauncher) launcher.focus();
     if (token && !PREVIEW && openSent !== o) poll(); // the team sees open/closed at once
