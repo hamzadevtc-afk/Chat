@@ -1380,7 +1380,7 @@ test('live visitors: every browser checks in, the team sees them, invites become
     assert.equal(me.status, 'browsing');
     assert.equal(me.visits, 2);
     assert.equal(me.ref, 'https://www.google.com/');
-    assert.ok(Date.now() - new Date(me.arrived_at) >= 120000, 'time on site from the visit start');
+    assert.ok(Date.now() - new Date(me.arrived_at) < 30000, 'time on site starts at zero when they arrive (not from an older visit)');
     assert.equal((await olly.api('live_visitors', { project_id: E.pj.Alpha })).json.visitors.some(x => x.id === me.id), false);
     assert.equal((await olly.api('invite_visitor', { visitor_id: me.id, body: 'hi' }, 'POST')).status, 404);
 
@@ -1457,6 +1457,47 @@ test('live visitors: every browser checks in, the team sees them, invites become
     sql(E.cfg, "DELETE FROM live_visitors WHERE ip_bucket = '10.18.9.9'");
   } finally {
     sql(E.cfg, `UPDATE projects SET theme_json = JSON_SET(COALESCE(theme_json,'{}'), '$.prechat', 'off') WHERE id = ${E.pj.Alpha}`);
+  }
+});
+
+test('live visitors: time on site starts at zero, keeps running across pages, restarts after leaving', async () => {
+  const v = new Visitor(base, E.keys.Alpha, ORIGIN, '10.21.0.1');
+  const vid = 'abcabcabcabcabcabcab0001';
+  const arrived = () => one(E.cfg, `SELECT TIMESTAMPDIFF(SECOND, arrived_at, UTC_TIMESTAMP()) s FROM live_visitors WHERE vid = '${vid}'`).s;
+  // A browser that says its visit began an hour ago still starts at zero on the server.
+  const info = JSON.stringify({ visits: 2, session: { start: Date.now() - 3600e3, pages: [] } });
+  await v.call('ping', { vid, page: 'https://www.example.test/', title: 'Home', info });
+  assert.ok(+arrived() <= 2, 'new arrival starts at zero');
+  // Ten minutes on the site, then a move to another page (old page closes, new one checks in): time kept.
+  sql(E.cfg, `UPDATE live_visitors SET arrived_at = UTC_TIMESTAMP() - INTERVAL 10 MINUTE WHERE vid = '${vid}'`);
+  await v.call('ping', { vid, left: '1' });
+  await v.call('ping', { vid, page: 'https://www.example.test/pricing', title: 'Pricing', info });
+  assert.ok(+arrived() >= 599, 'changing page keeps the time');
+  // Left the website (page closed over a minute ago), then came back: zero again.
+  await v.call('ping', { vid, left: '1' });
+  sql(E.cfg, `UPDATE live_visitors SET left_at = UTC_TIMESTAMP() - INTERVAL 90 SECOND WHERE vid = '${vid}'`);
+  await v.call('ping', { vid, page: 'https://www.example.test/', title: 'Home', info });
+  assert.ok(+arrived() <= 2, 'back after leaving: starts at zero');
+  // Gone quiet for over 2.5 minutes (closed the phone), then back: zero again.
+  sql(E.cfg, `UPDATE live_visitors SET arrived_at = UTC_TIMESTAMP() - INTERVAL 20 MINUTE, seen_at = UTC_TIMESTAMP() - INTERVAL 200 SECOND WHERE vid = '${vid}'`);
+  await v.call('ping', { vid, page: 'https://www.example.test/', title: 'Home', info });
+  assert.ok(+arrived() <= 2, 'back after going quiet: starts at zero');
+  sql(E.cfg, `DELETE FROM live_visitors WHERE vid = '${vid}'`);
+});
+
+test('chat button colours: closed and open background and icon, empty = brand colours', async () => {
+  const v = new Visitor(base, E.keys.Alpha, ORIGIN, '10.21.0.2');
+  let c = (await v.call('config')).json.config;
+  for (const k of ['launcher_bg', 'launcher_icon_color', 'launcher_open_bg', 'launcher_open_icon']) assert.equal(c[k], '', `${k} empty by default`);
+  sql(E.cfg, `UPDATE projects SET theme_json = JSON_SET(COALESCE(theme_json,'{}'), '$.launcher_bg', '#112233', '$.launcher_icon_color', '#FFEE00', '$.launcher_open_bg', '#FFFFFF', '$.launcher_open_icon', '#E5484D', '$.launcher_icon_color_bad', 'x') WHERE id = ${E.pj.Alpha}`);
+  try {
+    c = (await v.call('config')).json.config;
+    assert.deepEqual([c.launcher_bg, c.launcher_icon_color, c.launcher_open_bg, c.launcher_open_icon], ['#112233', '#FFEE00', '#FFFFFF', '#E5484D']);
+    sql(E.cfg, `UPDATE projects SET theme_json = JSON_SET(theme_json, '$.launcher_bg', 'red;background:url(x)') WHERE id = ${E.pj.Alpha}`);
+    c = (await v.call('config')).json.config;
+    assert.notEqual(c.launcher_bg, 'red;background:url(x)', 'only real colours get through');
+  } finally {
+    sql(E.cfg, `UPDATE projects SET theme_json = JSON_REMOVE(theme_json, '$.launcher_bg', '$.launcher_icon_color', '$.launcher_open_bg', '$.launcher_open_icon', '$.launcher_icon_color_bad') WHERE id = ${E.pj.Alpha}`);
   }
 });
 

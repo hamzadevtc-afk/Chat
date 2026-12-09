@@ -57,9 +57,6 @@ function live_ping(int $pid, array $in, array $settings): ?array
     $info = clean_visitor_info($in['info'] ?? null);
     $ua = mb_substr((string)($_SERVER['HTTP_USER_AGENT'] ?? ''), 0, 255) ?: null;
     $conv = !empty($in['token']) ? find_live_conversation($pid, (string)$in['token']) : null;
-    // When this visit began (from the chat box's own record), else now.
-    $start = $info && $info['session']['start'] ? (int)floor($info['session']['start'] / 1000) : 0;
-    $arrived = $start > time() - 86400 && $start <= time() + 60 ? gmdate('Y-m-d H:i:s', min($start, time())) : null;
 
     $row = q('SELECT * FROM live_visitors WHERE project_id = ? AND vid = ?', [$pid, $vid])->fetch();
     if (!$row) {
@@ -73,8 +70,9 @@ function live_ping(int $pid, array $in, array $settings): ?array
         }
         q('INSERT IGNORE INTO live_visitors (project_id, vid, conversation_id, ip_address, ip_bucket, user_agent, page_url, page_title, info_json,
                widget_open, tab_hidden, arrived_at, created_at, seen_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, UTC_TIMESTAMP()), UTC_TIMESTAMP(), UTC_TIMESTAMP())',
-            [$pid, $vid, $conv['id'] ?? null, $ip, $bucket, $ua, $page, $title, $info ? json_encode($info) : null, $open, $hidden, $arrived]);
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, UTC_TIMESTAMP(), UTC_TIMESTAMP(), UTC_TIMESTAMP())',
+            [$pid, $vid, $conv['id'] ?? null, $ip, $bucket, $ua, $page, $title, $info ? json_encode($info) : null, $open, $hidden]);
+        // Arriving (or back after leaving): the time on the website starts at zero.
         $id = (int)db()->lastInsertId();
         if ($id) {
             after_response(fn() => live_geo($id));
@@ -82,16 +80,18 @@ function live_ping(int $pid, array $in, array $settings): ?array
         return null;
     }
 
-    // A new visit (back after a long break): the clock starts again and an old invite is dropped.
-    $newVisit = $row['left_at'] !== null || strtotime($row['seen_at'] . ' UTC') < time() - 1800;
+    // Back after leaving the website: the clock starts again at zero. Moving to another page of the website
+    // (the page closes, the next one checks in within a minute) keeps the time running.
+    $newVisit = ($row['left_at'] !== null && strtotime($row['left_at'] . ' UTC') < time() - LIVE_LEFT_GRACE_SECONDS)
+        || strtotime($row['seen_at'] . ' UTC') < time() - LIVE_GONE_SECONDS;
     q('UPDATE live_visitors SET seen_at = UTC_TIMESTAMP(), left_at = ?, widget_open = ?, tab_hidden = ?,
             page_url = COALESCE(?, page_url), page_title = CASE WHEN ? IS NULL THEN page_title ELSE ? END,
             info_json = COALESCE(?, info_json), conversation_id = COALESCE(?, conversation_id),
             ip_address = ?, user_agent = COALESCE(?, user_agent),
-            arrived_at = CASE WHEN ? IS NOT NULL THEN ? WHEN ? THEN UTC_TIMESTAMP() ELSE arrived_at END
+            arrived_at = CASE WHEN ? THEN UTC_TIMESTAMP() ELSE arrived_at END
         WHERE id = ?',
         [$left ? gmdate('Y-m-d H:i:s') : null, $left ? 0 : $open, $hidden, $page, $page, $title, $info ? json_encode($info) : null, $conv['id'] ?? null,
-         $ip, $ua, $arrived, $arrived, $newVisit && !$left ? 1 : 0, (int)$row['id']]);
+         $ip, $ua, $newVisit && !$left ? 1 : 0, (int)$row['id']]);
     if ($ip !== $row['ip_address']) {
         after_response(fn() => live_geo((int)$row['id']));
     }

@@ -300,6 +300,10 @@ function widget_fields(): array
         'online_color'     => ['group' => 'Colours', 'label' => 'Online dot', 'type' => 'color', 'default' => '#7CB342'],
         'away_color'       => ['group' => 'Colours', 'label' => 'Away dot', 'type' => 'color', 'default' => '#F5A524'],
         'badge_color'      => ['group' => 'Colours', 'label' => 'Unread badge', 'type' => 'color', 'default' => '#E5484D'],
+        'launcher_bg'         => ['group' => 'Colours', 'label' => 'Chat button background (closed)', 'type' => 'color', 'optional' => true, 'default' => '', 'help' => 'The round chat button. Empty = brand colour.'],
+        'launcher_icon_color' => ['group' => 'Colours', 'label' => 'Chat button icon (closed)', 'type' => 'color', 'optional' => true, 'default' => '', 'help' => 'Empty = text on brand colour.'],
+        'launcher_open_bg'    => ['group' => 'Colours', 'label' => 'Chat button background (open)', 'type' => 'color', 'optional' => true, 'default' => '', 'help' => 'The button while the chat is open. Empty = same as closed.'],
+        'launcher_open_icon'  => ['group' => 'Colours', 'label' => 'Close (✕) colour (open)', 'type' => 'color', 'optional' => true, 'default' => '', 'help' => 'Empty = same as the closed icon.'],
 
         // ---- Layout & launcher
         'position'         => ['group' => 'Layout', 'label' => 'Position', 'default' => 'right', 'col' => true] + $sel(['right' => 'Bottom right', 'left' => 'Bottom left']),

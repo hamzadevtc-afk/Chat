@@ -298,7 +298,8 @@
     ':host{all:initial}*{box-sizing:border-box;margin:0;padding:0;font:inherit;color:inherit}[hidden]{display:none!important}' +
     '.w{font-family:var(--ff);font-size:14px;line-height:1.45;color:var(--pt);-webkit-font-smoothing:antialiased}' +
     'button{cursor:pointer;border:0;background:none}button:focus-visible,a:focus-visible,input:focus-visible,textarea:focus-visible{outline:2px solid var(--bc);outline-offset:2px}' +
-    '.launcher{position:fixed;bottom:var(--oy);right:var(--ox);z-index:var(--z);width:var(--ls);height:var(--ls);border-radius:50%;background:var(--bg);color:var(--tb);display:flex;align-items:center;justify-content:center;box-shadow:0 6px 24px rgba(0,0,0,.2);transition:transform .2s cubic-bezier(.2,.8,.2,1),filter .15s,box-shadow .2s;animation:lIn .45s cubic-bezier(.2,.8,.2,1)}' +
+    '.launcher{position:fixed;bottom:var(--oy);right:var(--ox);z-index:var(--z);width:var(--ls);height:var(--ls);border-radius:50%;background:var(--lb);color:var(--li);display:flex;align-items:center;justify-content:center;box-shadow:0 6px 24px rgba(0,0,0,.2);transition:transform .2s cubic-bezier(.2,.8,.2,1),filter .15s,box-shadow .2s;animation:lIn .45s cubic-bezier(.2,.8,.2,1)}' +
+    '.open .launcher{background:var(--lob);color:var(--loi)}' +
     '.launcher:hover{transform:scale(1.06);box-shadow:0 10px 30px rgba(0,0,0,.24)}.launcher:active{transform:scale(.96)}' +
     '.send:hover,.btn:hover,.lbl:hover{filter:brightness(1.1)}.send:active,.btn:active{filter:brightness(.9)}' +
     '.launcher svg{width:46%;height:46%;animation:ic .25s ease}.launcher img{width:100%;height:100%;border-radius:50%;object-fit:cover}' +
@@ -523,6 +524,8 @@
     var g = C.accent_color ? 'linear-gradient(135deg,' + C.brand_color + ',' + C.accent_color + ')' : C.brand_color;
     var v = {
       '--bc': C.brand_color, '--bg': g, '--tb': C.text_on_brand, '--pb': C.panel_bg, '--pt': C.panel_text,
+      '--lb': C.launcher_bg || g, '--li': C.launcher_icon_color || C.text_on_brand,
+      '--lob': C.launcher_open_bg || C.launcher_bg || g, '--loi': C.launcher_open_icon || C.launcher_icon_color || C.text_on_brand,
       '--ab': C.agent_bubble_bg, '--at': C.agent_bubble_text, '--on': C.online_color,
       '--avb': C.avatar_bg || g, '--hab': C.avatar_bg || 'rgba(255,255,255,.22)', '--avt': C.avatar_color || C.text_on_brand, '--aw': C.away_color, '--bd': C.badge_color,
       '--r': C.radius + 'px', '--ls': C.launcher_size + 'px', '--ox': C.offset_x + 'px', '--oy': C.offset_y + 'px',

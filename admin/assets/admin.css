@@ -606,6 +606,10 @@ input[role=switch]:checked::after { transform: translateX(16px); }
 .rdot.open .rface::after { content: ""; position: absolute; right: -2px; bottom: -2px; width: 13px; height: 13px; border-radius: 50%; background: var(--chatting); border: 2px solid #fff; }
 .rtip { position: absolute; bottom: calc(100% + 8px); left: 50%; transform: translateX(-50%); background: #221B33; color: #fff; font-size: 12px; font-weight: 500; line-height: 1.45; padding: 7px 10px; border-radius: 8px; white-space: pre; text-align: left; pointer-events: none; opacity: 0; transition: opacity .12s; max-width: 280px; overflow: hidden; text-overflow: ellipsis; }
 .rdot:hover .rtip, .rdot:focus-visible .rtip { opacity: 1; }
+/* Near the top of the radar the label opens below the bubble, near the sides it leans inwards, so it is never cut off. */
+.rdot.tip-below .rtip { bottom: auto; top: calc(100% + 8px); }
+.rdot.tip-left .rtip { left: auto; right: -6px; transform: none; }
+.rdot.tip-right .rtip { left: -6px; transform: none; }
 @keyframes dotIn { from { opacity: 0; transform: translate(-50%, -50%) scale(.3); } }
 .radar-note { margin: 0; font-size: 12.5px; color: var(--muted); text-align: center; max-width: 520px; }
 @media (prefers-reduced-motion: reduce) { .radar-sweep, .rdot::after { animation: none; } .rdot { transition: none; } }

@@ -2292,12 +2292,13 @@
     }
 
     /* ---------- radar ---------- */
-    var BANDS = [[0, 60, .1, .3], [60, 300, .32, .52], [300, 900, .54, .74], [900, Infinity, .76, .94]];
+    // [from s, to s, inner radius, outer radius]: new arrivals start on the outside and move in the longer they stay.
+    var BANDS = [[0, 60, .76, .94], [60, 300, .54, .74], [300, 900, .32, .52], [900, Infinity, .1, .3]];
     function spot(v) {
       var t = onSite(v), b = BANDS[0];
       for (var i = 0; i < BANDS.length; i++) if (t >= BANDS[i][0] && t < BANDS[i][1]) b = BANDS[i];
       var f = b[1] === Infinity ? Math.min(1, (t - b[0]) / 3600) : (t - b[0]) / (b[1] - b[0]);
-      var r = b[2] + (b[3] - b[2]) * Math.max(0, Math.min(1, f));
+      var r = b[3] - (b[3] - b[2]) * Math.max(0, Math.min(1, f));
       var a = hash(v.id) * Math.PI * 2;
       return [r * Math.cos(a), r * Math.sin(a)];
     }
@@ -2327,7 +2328,8 @@
         if (r > .95) { x.p[0] *= .95 / r; x.p[1] *= .95 / r; }
         d.style.left = (50 + x.p[0] * 50) + '%';
         d.style.top = (50 + x.p[1] * 50) + '%';
-        d.className = 'rdot ' + v.status + (v.chat_open ? ' open' : '') + (L.sel === v.id ? ' sel' : '');
+        d.className = 'rdot ' + v.status + (v.chat_open ? ' open' : '') + (L.sel === v.id ? ' sel' : '')
+          + (x.p[1] < -.25 ? ' tip-below' : '') + (x.p[0] > .4 ? ' tip-left' : x.p[0] < -.4 ? ' tip-right' : '');
         var ini = initials(v);
         if (d._face.textContent !== ini) d._face.textContent = ini;
         d._face.classList.toggle('anon', !ini);

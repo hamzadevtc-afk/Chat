@@ -49,14 +49,14 @@ layout_start('Live visitors', 'visitors', $u, 'page-visitors');
       <div class="radar-wrap" data-radar-wrap>
         <div class="radar" data-radar role="img" aria-label="Radar of visitors on your websites">
           <div class="radar-sweep" aria-hidden="true"></div>
-          <div class="ring r4"><span>15 min +</span></div>
-          <div class="ring r3"><span>5 – 15 min</span></div>
-          <div class="ring r2"><span>1 – 5 min</span></div>
-          <div class="ring r1"><span>Under 1 min</span></div>
+          <div class="ring r4"><span>Under 1 min</span></div>
+          <div class="ring r3"><span>1 – 5 min</span></div>
+          <div class="ring r2"><span>5 – 15 min</span></div>
+          <div class="ring r1"><span>15 min +</span></div>
           <div class="radar-core" aria-hidden="true"><?= icon('globe') ?></div>
           <div class="radar-dots" data-radar-dots></div>
         </div>
-        <p class="radar-note">Rings show how long each person has been on the website. New arrivals appear in the middle. Click someone to see who they are.</p>
+        <p class="radar-note">Rings show how long each person has been on the website. New arrivals appear on the outer ring and move towards the centre the longer they stay. Click someone to see who they are.</p>
       </div>
       <div class="live-table-wrap" data-live-list hidden>
         <table class="live-table">
